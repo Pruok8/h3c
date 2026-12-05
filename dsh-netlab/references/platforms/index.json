@@ -1,0 +1,254 @@
+{
+  "version": 1,
+  "updated": "2026-12-05",
+  "note": "平台知识索引：拓扑/型号/主题 → 文档 + 已知坑。由 lab_knowledge.py 读取；新增平台或型号改这里，不用改代码。",
+  "platforms": {
+    "h3c": {
+      "label": "H3C / Comware V7",
+      "simulator": "HCL (H3C Cloud Lab)",
+      "console": {
+        "base": 30001,
+        "span": 9999,
+        "rule": "30000 + device_id；topo2 起每槽位 +1000",
+        "note": "端口顺序由 HCL 决定，不从拓扑推就扫不到"
+      },
+      "discovery": [
+        "hcl_ports.py",
+        "net2map.py",
+        "hcl_bridge_devices"
+      ],
+      "knowledge": {
+        "root": ".",
+        "files": {
+          "gotchas": "gotchas.md",
+          "cases": "cases.md",
+          "recipes": "comware-recipes.md",
+          "ts": "ts-playbook.md"
+        }
+      },
+      "models": {
+        "S6850": {
+          "role": "switch-core",
+          "topics": [
+            "irf",
+            "m-lag",
+            "ospf",
+            "bgp",
+            "vlan"
+          ],
+          "pitfalls": [
+            "T7"
+          ]
+        },
+        "S5820V2-54QS-GE": {
+          "role": "switch-access",
+          "topics": [
+            "link-aggregation",
+            "vlan",
+            "port-access"
+          ],
+          "pitfalls": []
+        },
+        "MSR36-20": {
+          "role": "router",
+          "topics": [
+            "ospf",
+            "bgp",
+            "nat",
+            "pppoe",
+            "dhcp"
+          ],
+          "pitfalls": [
+            "T1",
+            "T3"
+          ]
+        },
+        "WX5540H-HCL": {
+          "role": "AC",
+          "topics": [
+            "wlan",
+            "capwap"
+          ],
+          "pitfalls": [
+            "T5"
+          ]
+        },
+        "WA6320-HCL": {
+          "role": "AP",
+          "topics": [
+            "wlan"
+          ],
+          "pitfalls": [
+            "T5"
+          ]
+        }
+      },
+      "pitfall_index": {
+        "T1": "入向 nat server 不生效（HCL 平台限制）",
+        "T2": "AC/AP 控制台要 GUI 启动后才存在；PC 没有 telnet 控制台",
+        "T3": "local-user 密码少于 10 位被静默拒绝",
+        "T4": "Comware 命令细节（display ospf peer / include 过滤 / undo nat server）",
+        "T5": "AC(WX5540H) 无线配置关键路径；AP 注册在 HCL 未跑通",
+        "T7": "S6850 SVI 上 OSPF 卡 Init/Waiting，改 p2p"
+      }
+    },
+    "huawei": {
+      "label": "Huawei / VRP V200R007",
+      "simulator": "eNSP",
+      "console": {
+        "base": 2000,
+        "span": 50,
+        "rule": "按设备启动顺序分配，2000/2001/2002…",
+        "note": "与 HCL 的 30001+ 完全不通用；h3c_* 工具不认这些端口"
+      },
+      "discovery": [
+        "ensp_topo.py"
+      ],
+      "knowledge": {
+        "root": "platforms/huawei",
+        "files": {
+          "wlan": "wlan-ac-ap.md",
+          "case": "case-2026-12-05-wlan.md"
+        }
+      },
+      "models": {
+        "AC6605": {
+          "role": "AC",
+          "topics": [
+            "wlan",
+            "capwap",
+            "dhcp",
+            "vlan"
+          ],
+          "pitfalls": [
+            "Y1",
+            "Y2",
+            "Y3",
+            "Y4",
+            "Y5",
+            "Y6",
+            "Y7"
+          ]
+        },
+        "AC6005": {
+          "role": "AC",
+          "topics": [
+            "wlan",
+            "capwap"
+          ],
+          "pitfalls": [
+            "Y1"
+          ]
+        },
+        "AP3030DN": {
+          "role": "AP",
+          "topics": [
+            "wlan"
+          ],
+          "pitfalls": [
+            "Y5",
+            "Y9"
+          ]
+        },
+        "S5700": {
+          "role": "switch",
+          "topics": [
+            "vlan",
+            "trunk",
+            "dhcp"
+          ],
+          "pitfalls": []
+        }
+      },
+      "pitfall_index": {
+        "Y1": "eNSP 的 AC 不支持 direct-forward 数据面（仍建 Wlan-Dbss，双出口导致终端拿不到 IP）",
+        "Y2": "console 端口从 2000 起，没有工程槽位概念",
+        "Y3": "save/reboot/forward-mode/ap-group/channel 都弹 [Y/N] —— ask.py --yes",
+        "Y4": "ap-group 组名不能以数字开头",
+        "Y5": "ap-group 变更触发 AP reset，短暂 fault（60~90s）",
+        "Y6": "改 CAPWAP 源/option 43 后必须重启 AP；AC 侧改 VAP 要 save+reboot",
+        "Y7": "STA/手机面板不显示 DHCP 拿到的 IP，只能 ipconfig / display station all",
+        "Y8": "eNSP 终端窗口是自绘虚拟列表，外部消息选不中行（只能人工点）",
+        "Y9": "宽表（display ap/vap all）会被控制台截断"
+      }
+    }
+  },
+  "topics": {
+    "wlan": {
+      "platforms": [
+        "h3c",
+        "huawei"
+      ],
+      "docs": [
+        "comware-recipes.md",
+        "platforms/huawei/wlan-ac-ap.md"
+      ]
+    },
+    "capwap": {
+      "platforms": [
+        "huawei"
+      ],
+      "docs": [
+        "platforms/huawei/wlan-ac-ap.md"
+      ]
+    },
+    "irf": {
+      "platforms": [
+        "h3c"
+      ],
+      "docs": [
+        "gotchas.md",
+        "comware-recipes.md"
+      ]
+    },
+    "m-lag": {
+      "platforms": [
+        "h3c"
+      ],
+      "docs": [
+        "gotchas.md"
+      ]
+    },
+    "ospf": {
+      "platforms": [
+        "h3c"
+      ],
+      "docs": [
+        "comware-recipes.md",
+        "ts-playbook.md"
+      ]
+    },
+    "bgp": {
+      "platforms": [
+        "h3c"
+      ],
+      "docs": [
+        "comware-recipes.md"
+      ]
+    },
+    "dhcp": {
+      "platforms": [
+        "h3c",
+        "huawei"
+      ],
+      "docs": [
+        "comware-recipes.md"
+      ]
+    }
+  },
+  "tools": {
+    "h3c": {
+      "discover": "hcl_ports.py / h3c_devices",
+      "run": "h3c_run / ask.py <port>",
+      "apply": "h3c_apply_plan / hcl_lab.py",
+      "verify": "h3c_verify / verify.py"
+    },
+    "huawei": {
+      "discover": "ensp_topo.py",
+      "run": "ask.py <port> --yes",
+      "apply": "ask.py --yes（逐段；暂无 plan 引擎）",
+      "verify": "待补（命令不同，思路同 h3c）"
+    }
+  },
+  "_rootNote": "knowledge.root 是相对 references/ 的路径（index.json 位于 references/platforms/）"
+}
