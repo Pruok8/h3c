@@ -1,0 +1,16 @@
+version = 5.10.3
+[vbox 127.0.0.1:16600]
+    workingdir = D:\NET\demo\working
+    udp = 10000
+    [[MSR36-20 PE1]]
+        device_id = 1
+        bridge_mac = 9a-30-72-14-01-00
+        slot0 = MSR36 384
+        GE_0/0 = PE2 GE_0/1
+        x = -1250.0
+        y = -250.0
+    [[MSR36-20 PE2]]
+        device_id = 2
+        bridge_mac = 9a-55-cd-21-02-00
+        slot0 = MSR36 384
+        GE_0/1 = PE1 GE_0/0

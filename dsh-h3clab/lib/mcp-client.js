@@ -11,8 +11,13 @@
  * - 首次调用时懒启动 + 自动握手：initialize -> 收响应 ->
  *   notifications/initialized（通知不带 id，不等待响应）。
  * - stdout 只用于 JSON-RPC 解析；stderr 一律转发给 DSH 日志。
- * - 子进程退出/出错/超时/被取消 -> 结束子进程并让所有在途请求以可读错误失败；
- *   下一次调用会重新 spawn + 重新握手（懒重启）。
+ * - 子进程退出/出错，或**已写出**请求超时/被取消 -> 结束子进程并让所有未完成
+ *   请求以可读错误失败；下一次调用会重新 spawn + 重新握手（懒重启）。
+ * - **单飞派发**：python 服务器是单线程串行处理的，所以客户端同一时刻只写出
+ *   一个带 id 的请求，其余在客户端内 FIFO 排队。排队请求的超时预算从**入队**
+ *   起算，但到期/取消只失败它自己，**绝不**结束共享子进程（否则一个排队的短
+ *   超时请求会 kill 掉 python，把另一条正在真下发的 apply_plan 打断成半配置）。
+ *   已写出请求的超时/取消仍按原有语义结束子进程，用于从卡死中恢复。
  *
  * 只依赖 Node 内置模块，不引入任何第三方运行时依赖。
  */
@@ -149,8 +154,26 @@ export class McpStdioClient {
     this.child = null
     /** stdout 行缓冲。 */
     this.buffer = ''
-    /** id -> { resolve, reject, timer, abortListener, signal, label } */
+    /**
+     * 已写出、等响应的请求（id -> entry）。
+     *
+     * 单飞派发：同一时刻最多一条，所以这个 Map 的大小只会是 0 或 1。
+     * 响应按 id 在这里对上并结算。
+     */
     this.pending = new Map()
+    /**
+     * 排队中（尚未写出）的请求，严格 FIFO。
+     *
+     * 为什么需要它：python 服务器是单线程的，一次只处理一条消息。客户端如果
+     * 把请求全部写进管道，排队请求的超时预算会从"写入"那一刻起算——它可能
+     * 根本没被服务器读到，却先超时，然后按旧语义 kill 掉共享子进程，把正在
+     * 真下发的 apply_plan 一起打断。排队 + 从真正写出起算超时才是对的。
+     */
+    this.queue = []
+    /** 当前已派发的请求（pending 里唯一那条）；null 表示空闲。 */
+    this.inFlight = null
+    /** dispatchNext() 重入保护：内存流 child 可能在 write() 里同步产生响应。 */
+    this.dispatching = false
     this.nextId = 0
     /** 正在进行的启动+握手 promise，避免并发重复 spawn。 */
     this.starting = null
@@ -303,7 +326,12 @@ export class McpStdioClient {
   }
 
   /**
-   * 结束子进程，并让所有在途请求失败。
+   * 结束子进程，并让所有未完成的请求失败。
+   *
+   * 已写出（在途）请求按原有文本失败；排队（未写出）请求以「python 子进程已
+   * 结束」失败——它们一个字节都还没发出去，错误文本必须说清楚，避免被误读成
+   * "服务器拒绝了请求"。
+   *
    * @param {object|null} child 目标子进程。
    * @param {string} reason 给用户看的失败原因。
    * @param {string} [extra] 附加说明（通常是最近的 python stderr）。
@@ -312,13 +340,18 @@ export class McpStdioClient {
     if (this.child === child)
       this.child = null
     this.buffer = ''
-    const entries = [...this.pending.entries()]
+    const dispatched = [...this.pending.values()]
     this.pending.clear()
-    for (const [, entry] of entries) {
-      if (entry.abortListener !== undefined && entry.signal !== undefined)
-        entry.signal.removeEventListener('abort', entry.abortListener)
-      clearTimeout(entry.timer)
+    const queued = this.queue
+    this.queue = []
+    this.inFlight = null
+    for (const entry of dispatched) {
+      this.finishEntry(entry)
       entry.reject(new Error(`MCP ${entry.label} 中断：${reason}${extra}`))
+    }
+    for (const entry of queued) {
+      this.finishEntry(entry)
+      entry.reject(new Error(`MCP ${entry.label} 中断：python 子进程已结束（${reason}），请求未发出${extra}`))
     }
     if (child !== null && child.exitCode === null && child.signalCode === null) {
       try {
@@ -352,50 +385,177 @@ export class McpStdioClient {
     }
   }
 
-  /** 结算一个在途请求。 */
+  /** 清理一个请求的定时器与 abort 监听（幂等，settled 置位）。 */
+  finishEntry(entry) {
+    if (entry.settled)
+      return
+    entry.settled = true
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    if (entry.abortListener !== undefined && entry.signal !== undefined) {
+      entry.signal.removeEventListener('abort', entry.abortListener)
+      entry.abortListener = undefined
+    }
+  }
+
+  /** 从排队队列里摘掉一个请求（不在队列里则忽略）。 */
+  removeFromQueue(entry) {
+    const index = this.queue.indexOf(entry)
+    if (index < 0)
+      return false
+    this.queue.splice(index, 1)
+    return true
+  }
+
+  /** 结算一个已派发的请求（收到响应时调用）：清空 in-flight 后按 FIFO 递补。 */
   settle(id, outcome) {
     const entry = this.pending.get(id)
     if (entry === undefined)
       return
     this.pending.delete(id)
-    clearTimeout(entry.timer)
-    if (entry.abortListener !== undefined && entry.signal !== undefined)
-      entry.signal.removeEventListener('abort', entry.abortListener)
+    if (this.inFlight === entry)
+      this.inFlight = null
+    this.finishEntry(entry)
     if (outcome.error !== undefined)
       entry.reject(outcome.error)
     else
       entry.resolve(outcome.result)
+    // 服务器空出来了，立刻派发队列里的下一个。
+    this.dispatchNext()
+  }
+
+  /** 排队请求超时：只失败自己，**不碰**共享子进程。 */
+  onQueueTimeout(entry) {
+    if (entry.settled || entry.dispatched)
+      return
+    this.removeFromQueue(entry)
+    this.finishEntry(entry)
+    entry.reject(new Error(`MCP ${entry.label} 排队超时（${entry.timeoutMs} ms）：请求未发出，未结束 python 子进程；服务器可能正忙于前一个请求，可稍后重试`))
+  }
+
+  /** 已派发请求超时：恢复原有语义——先失败自己，再结束子进程。 */
+  onDispatchTimeout(entry) {
+    if (entry.settled || !entry.dispatched)
+      return
+    this.pending.delete(entry.id)
+    if (this.inFlight === entry)
+      this.inFlight = null
+    this.finishEntry(entry)
+    entry.reject(new Error(`MCP ${entry.label} 超时（${entry.timeoutMs} ms），已结束 python 子进程；下次调用会重新启动`))
+    // killChild 会顺带让队列里的请求以「子进程已结束」失败（它们还没发出）。
+    this.killChild(`MCP ${entry.label} 超时`)
+  }
+
+  /** AbortSignal 触发：排队中的只失败自己；已派发的仍结束子进程。 */
+  onAbort(entry) {
+    if (entry.settled)
+      return
+    if (!entry.dispatched) {
+      this.removeFromQueue(entry)
+      this.finishEntry(entry)
+      entry.reject(new Error(`MCP ${entry.label} 已被调用方取消：请求未发出，未结束 python 子进程`))
+      return
+    }
+    this.pending.delete(entry.id)
+    if (this.inFlight === entry)
+      this.inFlight = null
+    this.finishEntry(entry)
+    entry.reject(new Error(`MCP ${entry.label} 已被调用方取消，已结束 python 子进程`))
+    this.killChild(`MCP ${entry.label} 被取消`)
   }
 
   /**
-   * 登记一个请求并写入。id 自增，超时/取消都会结束子进程。
+   * 单飞派发：没有 in-flight 时，从 FIFO 队列头部取出下一个请求写出。
+   *
+   * dispatchOne() 的 write() 可能同步触发响应结算（自测的内存流 child），
+   * 所以用循环 + 重入保护，而不是递归。
+   */
+  dispatchNext() {
+    if (this.dispatching)
+      return
+    this.dispatching = true
+    try {
+      while (this.inFlight === null && this.queue.length > 0)
+        this.dispatchOne(this.queue.shift())
+    }
+    finally {
+      this.dispatching = false
+    }
+  }
+
+  /** 真正写出一个请求；写出成功后才起算派发超时。 */
+  dispatchOne(entry) {
+    // 防御：从队列取出前已被结算（理论上不会发生）。
+    if (entry.settled)
+      return
+    entry.dispatched = true
+    this.inFlight = entry
+    // 排队计时到此为止；派发后的超时预算从真正写出起算。
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    // 先登记 pending 再写：内存流 child 可能在 write() 里同步给出响应。
+    this.pending.set(entry.id, entry)
+    const written = this.write({ jsonrpc: '2.0', id: entry.id, method: entry.method, params: entry.params })
+    if (!written) {
+      this.pending.delete(entry.id)
+      if (this.inFlight === entry)
+        this.inFlight = null
+      this.finishEntry(entry)
+      entry.reject(new Error(`MCP ${entry.label} 无法写入请求：python 子进程的 stdin 不可用`))
+      return
+    }
+    // 同步响应已在 write() 内结算，不必再起定时器。
+    if (entry.settled)
+      return
+    // 注意：不要 unref。在途请求必须把事件循环留住（真实场景下子进程句柄也会留住），
+    // 否则无人等待时超时定时器可能永远不触发。请求结算/失败时都会 clearTimeout。
+    entry.timer = setTimeout(() => this.onDispatchTimeout(entry), entry.timeoutMs)
+  }
+
+  /**
+   * 登记一个请求：先入 FIFO 队列，再由 dispatchNext() 单飞写出。
+   *
+   * 超时/取消语义（修复 P1：排队请求的超时曾 kill 共享 python，把另一条正在
+   * 真下发的 apply_plan 一起打断成半配置）：
+   * - 排队阶段：超时预算从**入队**起算（排队也是等待），但到期/取消只失败自己、
+   *   **绝不**结束子进程——请求还没写出，结束 python 只会连累正在干活的请求。
+   * - 派发阶段：预算从**真正写出**起算；到期/取消恢复原有语义（结束子进程，
+   *   队列里的请求随之以「子进程已结束」失败），用于从服务器卡死中恢复。
    */
   writeRequest(method, params, timeoutMs, label, signal) {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       if (signal !== undefined && signal.aborted) {
-        reject(new Error(`MCP ${label} 在发起前已被取消`))
+        reject(new Error(`MCP ${label} 在发起前已被取消：请求未发出，未结束 python 子进程`))
         return
       }
-      const timer = setTimeout(() => {
-        this.settle(id, { error: new Error(`MCP ${label} 超时（${timeoutMs} ms），已结束 python 子进程；下次调用会重新启动`) })
-        this.killChild(`MCP ${label} 超时`)
-      }, timeoutMs)
-      // 注意：不要 unref。在途请求必须把事件循环留住（真实场景下子进程句柄也会留住），
-      // 否则无人等待时超时定时器可能永远不触发。请求结算/失败时都会 clearTimeout。
-      const entry = { resolve, reject, timer, label, signal, abortListener: undefined }
+      const entry = {
+        id,
+        method,
+        params: params ?? {},
+        timeoutMs,
+        label,
+        signal,
+        resolve,
+        reject,
+        timer: undefined,
+        abortListener: undefined,
+        dispatched: false,
+        settled: false
+      }
+      // 排队计时从入队起算；被派发时换成从真正写出起算的新计时器。
+      // 不要 unref：排队/在途请求必须把事件循环留住，否则无人在等时超时定时器可能永远不触发。
+      entry.timer = setTimeout(() => this.onQueueTimeout(entry), timeoutMs)
       if (signal !== undefined) {
-        entry.abortListener = () => {
-          this.settle(id, { error: new Error(`MCP ${label} 已被调用方取消，已结束 python 子进程`) })
-          this.killChild(`MCP ${label} 被取消`)
-        }
+        entry.abortListener = () => this.onAbort(entry)
         signal.addEventListener('abort', entry.abortListener, { once: true })
       }
-      this.pending.set(id, entry)
-      const written = this.write({ jsonrpc: '2.0', id, method, params: params ?? {} })
-      if (!written) {
-        this.settle(id, { error: new Error(`MCP ${label} 无法写入请求：python 子进程的 stdin 不可用`) })
-      }
+      this.queue.push(entry)
+      this.dispatchNext()
     })
   }
 

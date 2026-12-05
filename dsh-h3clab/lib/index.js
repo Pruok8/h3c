@@ -2,7 +2,12 @@
  * dsh-h3clab —— DeepSeek Harness 的 H3C 实验自动化工具桥。
  *
  * 本插件不实现任何设备驱动：它用 stdio 与一个 MCP 服务器
- * （scripts/server.py）通信，把 MCP 工具转成 DSH 原生工具。
+ * （scripts/server.py）通信，把 MCP 工具转成 DSH 原生的 13 个 `h3c_*` 工具。
+ *
+ * 0.10.0 起，原先独立安装的 dsh-hclbridge 也并了进来：同一份包里还有
+ * 11 个 `hcl_bridge_*` 工具（HCL 控制面：端口推算/设备状态/RPC 探测/拓扑体检），
+ * 它们不走 MCP，直接一次性调用 `python py/bridge_api.py`。
+ * 所以**只安装本包一个插件**就够了，不需要再装 dsh-hclbridge。
  *
  * 除了 host 半边，本包还有一个**客户端半边**（`lib/client.js`，浏览器里跑的
  * 设置面板），两者通过一条同源 HTTP 路由（`lib/panel.js`）通信：
@@ -14,9 +19,28 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { buildServerConfig, resolveConfig } from './config.js'
+import { createHclDiscovery } from './hcl-discover.js'
+import {
+  BRIDGE_TOOL_NAMES,
+  HclBridgeDaemon,
+  daemonScriptPath,
+  registerHclBridgeTools
+} from './hclbridge/index.js'
 import { McpStdioClient } from './mcp-client.js'
-import { PANEL_ROUTE, createPanelHandler } from './panel.js'
-import { createH3cTools, TOOL_NAMES } from './tools.js'
+import { PANEL_ROUTE, PANEL_TOOL_NAMES, createPanelHandler } from './panel.js'
+
+/** 插件版本号（交付物报告里会写进去；读不到就当 dev）。 */
+const PLUGIN_VERSION = (() => {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+    const v = JSON.parse(raw).version
+    return typeof v === 'string' ? v : 'dev'
+  }
+  catch {
+    return 'dev'
+  }
+})()
+import { createH3cTools } from './tools.js'
 
 /** 插件名，必须与 cordis.patch.yml 里的 name 一致。 */
 export const name = 'dsh-h3clab'
@@ -34,6 +58,7 @@ export const SETTINGS_FILE_NAME = 'settings.json'
 
 export {
   Config,
+  DEFAULT_BRIDGE_API_PATH,
   DEFAULT_SERVER_PATH,
   buildServerConfig,
   defaultEvidenceRoot,
@@ -43,6 +68,22 @@ export {
   dshHome,
   resolveConfig
 } from './config.js'
+export {
+  BRIDGE_TOOL_NAMES,
+  DEFAULT_BRIDGE_TIMEOUT_MS,
+  DEFAULT_DAEMON_IDLE_MS,
+  DEFAULT_PORT_BASES,
+  HclBridgeDaemon,
+  buildDaemonArgs,
+  createBridgeRunner,
+  createHclBridgeTools,
+  daemonScriptPath,
+  devicePortMap,
+  registerHclBridgeTools,
+  resolveBridgeApiPath,
+  resolveBridgePorts,
+  resolvePython
+} from './hclbridge/index.js'
 export { McpStdioClient } from './mcp-client.js'
 export {
   PORT_SOURCES,
@@ -67,7 +108,7 @@ export {
   lockKeysForTool
 } from './port-lock.js'
 export { PLATFORM_ECHO, ROUTE_PROTO, SUBINTERFACE_ENCAP, UNDO_WITHOUT_NUMBER, platformEchoNotes } from './platform-notes.js'
-export { PANEL_ROUTE, REAL_PUSH_CONFIRM, createPanelHandler, resultText } from './panel.js'
+export { PANEL_ROUTE, PANEL_TOOL_NAMES, REAL_PUSH_CONFIRM, createPanelHandler, isJsonRequest, isSameOriginRequest, resultText } from './panel.js'
 export { TOOL_MAPPING, TOOL_NAMES, createH3cTools } from './tools.js'
 
 /**
@@ -204,12 +245,33 @@ export function apply(ctx, config) {
     log
   })
 
-  // 插件卸载时回收 python 子进程。
+  // HCL 工程探测（异步 + TTL 缓存）：h3c_* 与 hcl_bridge_* 共用同一个实例 ——
+  // 0.10.0 的「端口证据链单一权威」靠的就是这里只造一个 discovery。
+  const discovery = createHclDiscovery({ log })
+  // 常驻 hclbridged：只有真正写设备（device_start/stop + allow_write + allow_bind）时才 spawn，
+  // 平常不占任何进程；idle 到点它会自己退出。
+  const bridgeDaemon = resolved.hclBridgeEnabled
+    ? new HclBridgeDaemon({
+        python: resolved.pythonCommand,
+        script: daemonScriptPath(resolved.bridgeApiPath),
+        netFile: resolved.netFile,
+        hclHome: resolved.hclHome,
+        idleMs: resolved.bridgeDaemonIdleMs,
+        // 面板/重载改了 netFile 后，下一次启动守护进程用新拓扑（不用重启插件）。
+        getNetFile: () => resolved.netFile,
+        log
+      })
+    : null
+
+  // 插件卸载时回收 python 子进程（MCP + 常驻 hclbridged）。
   // Cordis 4 的 ctx.effect(body) 里 body 立即执行并返回 disposer，disposer 在
   // fiber 卸载时按后进先出执行；ctx.on('dispose') 在 cordis 4 中并不是公开事件，
   // 因此只作为 effect 不可用时的兜底。
   const disposeClient = () => {
     client.close()
+    if (bridgeDaemon !== null) {
+      bridgeDaemon.close().catch(() => { /* 卸载路径不关心优雅关闭失败 */ })
+    }
   }
   if (typeof ctx.effect === 'function')
     ctx.effect(() => disposeClient, 'dsh-h3clab: mcp-stdio-client')
@@ -218,11 +280,28 @@ export function apply(ctx, config) {
 
   // `log` 也一并传下去：per-port 互斥锁与 HCL 工程探测都要在日志里留痕
   // （谁占着端口、探测到了哪些工程），否则这类“改错了没人知道”的问题无法排查。
-  const tools = createH3cTools(client, { ...resolved, log })
+  const tools = createH3cTools(client, { ...resolved, log, discovery })
   for (const tool of tools)
     ctx.tools.register(tool)
 
   log('info', `已注册 ${tools.length} 个 H3C 工具（python=${resolved.pythonCommand}，server=${resolved.serverPath}）；首次调用时才启动 MCP 服务器`)
+
+  // ---- HCL 控制面（0.10.0 起，原 dsh-hclbridge 并入本包）----
+  // 刻意用**独立 try/告警**：bridge 半边坏掉（python 缺失 / api 丢失 / 定义抛错）
+  // 只丢 11 个 hcl_bridge_* 工具，13 个 h3c_* 工具和面板必须照常可用。
+  if (resolved.hclBridgeEnabled)
+    registerHclBridgeTools(ctx, {
+      pythonCommand: resolved.pythonCommand,
+      apiPath: resolved.bridgeApiPath,
+      hclHome: resolved.hclHome,
+      netFile: resolved.netFile,
+      timeoutMs: resolved.bridgeTimeoutMs,
+      env: resolved.env,
+      discovery,
+      daemon: bridgeDaemon
+    }, log)
+  else
+    log('info', 'hclBridgeEnabled=false：跳过 11 个 HCL 控制面工具（h3c_* 工具不受影响）')
 
   /** 保存面板设置：重算配置、重写 JSON、重启 python（下次调用生效）。 */
   const saveSettings = (next) => {
@@ -231,6 +310,9 @@ export function apply(ctx, config) {
     writeSettings(settingsPath, settings, log)
     writeServerConfig(resolved, log)
     client.restart('面板更新了实验层设置')
+    // 绑定会话是按旧 netFile 建的：结束它，下次写操作会用新配置重启并重新绑定。
+    if (bridgeDaemon !== null)
+      bridgeDaemon.killChild('面板更新了实验层设置')
     return settings
   }
 
@@ -239,12 +321,15 @@ export function apply(ctx, config) {
     ctx.inject(['webServer'], (panelCtx) => {
       const handler = createPanelHandler({
         ctx: panelCtx,
-        toolNames: TOOL_NAMES,
+        // ★ 面板是独立 HTTP 入口，白名单必须比「全部工具」更窄：
+        //   排除 h3c_report / h3c_lab_state / h3c_memory_write 这类带任意路径写参数的工具。
+        toolNames: PANEL_TOOL_NAMES,
         getResolved: () => resolved,
         getSettings: () => settings,
         saveSettings,
         getSettingsPath: () => settingsPath,
         getServerConfigPath: () => serverConfigFile,
+        pluginVersion: PLUGIN_VERSION,
         log
       })
       panelCtx.effect(() => panelCtx.webServer.register({
@@ -252,7 +337,8 @@ export function apply(ctx, config) {
         path: PANEL_ROUTE,
         handler
       }), 'dsh-h3clab: panel-routes')
-      log('info', `H3CLab 面板 API 已挂载：${PANEL_ROUTE}（可用工具 ${TOOL_NAMES.length} 个）`)
+      log('info', `H3CLab 面板 API 已挂载：${PANEL_ROUTE}（面板白名单 ${PANEL_TOOL_NAMES.length} 个工具；`
+        + 'h3c_report/h3c_lab_state/h3c_memory_write 不开放给面板）')
     })
   }
   else {
@@ -261,7 +347,8 @@ export function apply(ctx, config) {
 
   // 拓扑未配置是"会导致工具不可用"的配置缺口，必须显式吵醒用户，而不是静默猜一个。
   if (resolved.netFile === '') {
-    log('warn', '未配置 netFile：h3c_topology 会直接报错；h3c_devices 也不得不退回内置兜底端口范围。'
+    log('warn', '未配置 netFile：h3c_topology 会直接报错；h3c_devices 也不得不退回内置兜底端口范围；'
+      + 'hcl_bridge_ports / hcl_bridge_lint 也必须每次显式传 net_file。'
       + '请在 profile 的 cordis.patch.yml 里给 dsh-h3clab 设置 netFile，'
       + '或打开设置里的 H3CLab 面板直接填。')
   }

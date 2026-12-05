@@ -47,7 +47,8 @@ export const TOOL_MAPPING = Object.freeze({
   h3c_cfgdiff: 'hcl_cfgdiff',
   h3c_lab_state: 'hcl_lab_state',
   h3c_report: 'hcl_report',
-  h3c_memory_write: 'hcl_memory_write'
+  h3c_memory_write: 'hcl_memory_write',
+  h3c_export_configs: 'hcl_export_configs'
 })
 
 /** 全部 DSH 工具名（顺序即注册顺序）。 */
@@ -282,6 +283,24 @@ const TOOL_SPECS = [
     })
   },
   {
+    name: 'h3c_export_configs',
+    kind: 'read',
+    description: '导出每台设备的 running-config（只读），供交付物使用：configs/<设备>.cfg + export.json 清单。不会把几万字符回灌到上下文里。',
+    parameters: {
+      ports: { type: 'array', items: { type: 'integer' }, description: '控制台端口数组（省略=设置里的 ports）。' },
+      out_dir: { type: 'string', description: '输出目录（省略=证据目录下 deliver-<时间戳>）。' },
+      timeout: { type: 'number', description: '单条命令等待秒数（默认 25）。' },
+      workers: { type: 'integer', description: '并发设备数 1-5（默认 4）。' },
+      extra_cmds: { type: 'array', items: { type: 'string' }, description: '额外导出的只读命令（如 display ip routing-table）。' }
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `导出配置${Array.isArray(args.ports) ? ` · ${args.ports.length} 台` : ''}`,
+      kind: 'read',
+      rawInput: args.out_dir ?? undefined
+    })
+  },
+  {
     name: 'h3c_lab_state',
     kind: 'edit',
     description: 'Read/write the lab state JSON to remember progress across calls. Every write backs up to <file>.bak-<timestamp> first.',
@@ -393,7 +412,7 @@ async function prepareDeviceArguments(args, deps) {
 
   /** 显式指名工程：直接按名字解析，识别不了就报可读错误（不静默猜）。 */
   if (project !== '' && discovery !== null) {
-    const selected = discovery.select(project)
+    const selected = await discovery.select(project)
     if (!selected.ok) {
       throw new Error(`${selected.reason}。可用 h3c_devices（不带 project）先看配置端口，`
         + '并确认 HCL 已打开该工程、设备已启动。')
@@ -418,13 +437,14 @@ async function prepareDeviceArguments(args, deps) {
   }
 
   // 没指名工程：按置信度选端口来源（显式 > netstat 实测 > device_id 推算 > 兜底）。
-  const discoveredProjects = discovery === null ? [] : (discovery.discover().projects ?? [])
-  const plan = planDevicePorts({
+  // 0.10.0：planDevicePorts 是走 async discovery 的；显式 ports 时它内部完全不探测。
+  const plan = await planDevicePorts({
     explicitPorts,
     discovery,
     netFile,
     topology: deps?.topology ?? null
   })
+  const discoveredProjects = Array.isArray(plan.projects) ? plan.projects : []
   const notes = []
   if (plan.ports.length > 0) {
     out.ports = [...plan.ports]

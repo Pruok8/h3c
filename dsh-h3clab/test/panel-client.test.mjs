@@ -178,6 +178,26 @@ export async function runPanelClientTests(check, clientBundlePath) {
             evidence: { file: '20261011-104000 / SW1.txt', lines: ['### SW1', '$ display clock', '% Unrecognized command'] }
           }
         }
+        if (String(url).includes('/live')) {
+          return {
+            ok: true,
+            now: Date.UTC(2026, 9, 17, 22, 50, 0),
+            devices: [
+              {
+                file: 'live-R1.txt', name: 'R1', port: 30010, mode: '下发',
+                total: 142, doneCount: 37, running: true, finished: false, ageMs: 120,
+                current: 'interface GigabitEthernet 0/2',
+                tail: ['[R1-GigabitEthernet0/2]']
+              },
+              {
+                file: 'live-HX.txt', name: 'HX', port: 30002, mode: '下发 + save force',
+                total: 256, doneCount: 256, running: false, finished: true, ageMs: 64000,
+                current: 'save force',
+                tail: ['Saved the current configuration.']
+              }
+            ]
+          }
+        }
         if (String(url).includes('/call')) {
           return {
             ok: true,
@@ -314,18 +334,99 @@ export async function runPanelClientTests(check, clientBundlePath) {
       assert.ok(text.includes('计划文件是') && text.includes('路径'), '计划页应说明 plan_json 是路径')
     })
 
-    await check('客户端：实时面板挂载就去拉 /activity，并渲染流水与设备回显', async () => {
+    await check('客户端：实验看板（可视化）挂载就去拉 /activity，流水折叠在底部', async () => {
       fetchCalls.length = 0
       const live = registrations.get('main').Component
       render(live, React)
       await settle()
       const text = textOf(render(live, React))
-      assert.ok(text.includes('实时操作'), `实时面板应有标题：${text.slice(0, 200)}`)
-      assert.ok(text.includes('hcl_run_command'), '应显示工具名')
-      assert.ok(text.includes('display clock'), '应显示设备回显内容')
-      assert.ok(text.includes('Unrecognized'), '应显示报错行')
+      // 看板主体：标题 + 阶段 + 需求矩阵 + 网络分层 + 平台限制
+      assert.ok(text.includes('A 组网络'), `看板应有当前实验的标题：${text.slice(0, 200)}`)
+      assert.ok(text.includes('拓扑与设备') && text.includes('二层：VLAN10 三角'), '看板应列出当前实验的建设阶段')
+      assert.ok(text.includes('需求 (') && text.includes('网络分层') && text.includes('限制 ('), '看板应有需求/分层/限制的页签')
+      assert.ok(text.includes('建设阶段'), '看板应有建设阶段页签')
+      assert.ok(text.includes('A 组网络'), '看板标题应来自当前实验的声明文件')
+      assert.ok(text.includes('工具调用'), '底部实时条应显示工具调用数')
+      // 原始流水默认收起（页面先给结论，细节按需展开）
+      assert.ok(!text.includes('操作流水（每次工具调用）'), '原始流水默认应收起')
       const call = fetchCalls.find(item => String(item.url).includes('/activity'))
-      assert.ok(call !== undefined, '实时面板没有请求 /activity')
+      assert.ok(call !== undefined, '看板没有请求 /activity')
+
+      // 点「展开原始流水」后，应能看回原来的工具调用与设备回显
+      const toggle = findByText(render(live, React), '展开原始流水 ↑')
+      assert.ok(toggle !== null, '应有关闭/展开原始流水的按钮')
+      toggle.props.onClick()
+      const expanded = textOf(render(live, React))
+      assert.ok(expanded.includes('操作流水（每次工具调用）'), '展开后应显示流水标题')
+      assert.ok(expanded.includes('hcl_run_command'), '应显示工具名')
+      assert.ok(expanded.includes('display clock'), '应显示设备回显内容')
+      assert.ok(expanded.includes('Unrecognized'), '应显示报错行')
+    })
+
+    await check('客户端：实时操作台显示当前设备/当前命令，并发时可按设备切换', async () => {
+      const live = registrations.get('main').Component
+      render(live, React)
+      await settle()
+      const text = textOf(render(live, React))
+      assert.ok(text.includes('实时操作台'), '应有实时操作台')
+      assert.ok(text.includes('正在下发'), '运行中的设备要有状态标记')
+      assert.ok(text.includes('interface GigabitEthernet 0/2'), '应显示当前正在执行的命令')
+      assert.ok(text.includes('第 37/142 条'), '应显示第几条/共几条')
+      assert.ok(text.includes('跟随最新'), '多台并发时应给设备选择器')
+      assert.ok(text.includes('30010') && text.includes('30002'), '选择器里要有每台设备的端口')
+
+      // 点 HX 的 chip：应切换到那台设备，并显示它的最后一条命令
+      // 交付物按钮：面板上必须能一键生成「配置 + 注释 + 报告」
+      assert.ok(textOf(render(live, React)).includes('生成交付物'), '页脚应有「生成交付物」按钮')
+
+      // 左侧阶段导航：点第 1 个阶段，右侧详情应变成它的标题（同一个标题在导航里出现两次）
+      const railBtn = findElement(render(live, React), item => item.type === 'button'
+        && item.props !== null && typeof item.props === 'object'
+        && typeof item.props.onClick === 'function'
+        && textOf(item).includes('拓扑与设备'))
+      assert.ok(railBtn !== null, '左侧应能点阶段')
+      railBtn.props.onClick()
+      const afterStep = textOf(render(live, React))
+      assert.ok(afterStep.includes('确认 10 台设备都起来'), '切到第 1 个阶段后，详情应显示它的目标')
+
+      const chip = findElement(render(live, React), item => typeof item.type === 'string'
+        && item.props !== null && typeof item.props === 'object'
+        && typeof item.props.onClick === 'function'
+        && textOf(item).includes('HX'))
+      assert.ok(chip !== null, '应能点选 HX 这台设备')
+      chip.props.onClick()
+      const after = textOf(render(live, React))
+      assert.ok(after.includes('save force'), '切到 HX 后应显示它的最后一条命令')
+    })
+
+    await check('客户端：看板四个页签都能切换并渲染（阶段/需求/分层/限制）', async () => {
+      const live = registrations.get('main').Component
+      render(live, React)
+      await settle()
+      const tabButton = prefix => findElement(render(live, React), item => item.type === 'button'
+        && item.props !== null && typeof item.props === 'object'
+        && typeof item.props.onClick === 'function'
+        && textOf(item).startsWith(prefix))
+
+      assert.ok(textOf(render(live, React)).includes('建设阶段'), '默认应停在阶段页')
+
+      const reqsBtn = tabButton('需求')
+      assert.ok(reqsBtn !== null, '应有「需求」页签')
+      reqsBtn.props.onClick()
+      const reqsText = textOf(render(live, React))
+      assert.ok(reqsText.includes('二层动态聚合') || reqsText.includes('OSPF'), '需求页应列出需求条目')
+
+      const archBtn = tabButton('网络分层')
+      assert.ok(archBtn !== null, '应有「网络分层」页签')
+      archBtn.props.onClick()
+      const archText = textOf(render(live, React))
+      assert.ok(archText.includes('接入层') || archText.includes('核心'), '分层页应显示分层')
+
+      const limitsBtn = tabButton('限制')
+      assert.ok(limitsBtn !== null, '应有「限制」页签')
+      limitsBtn.props.onClick()
+      const limitsText = textOf(render(live, React))
+      assert.ok(limitsText.includes('纯二层') || limitsText.includes('限制'), '限制页应显示限制条目')
     })
 
     await check('客户端：不直接调设备（只跟 /h3clab/api 说话）', async () => {

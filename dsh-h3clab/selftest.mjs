@@ -6,7 +6,7 @@
  *   1. 握手（initialize + notifications/initialized）、tools/list、tools/call；
  *   2. isError / JSON-RPC error 转成可读失败；
  *   3. 超时会 kill 子进程，且下一次调用能懒重启；
- *   4. lib/index.js 可加载，apply 用假 ctx 会注册 8 个工具，字段齐全；
+ *   4. lib/index.js 可加载，apply 用假 ctx 会注册 24 个工具（13 h3c + 11 hcl_bridge），字段齐全；
  *   5. 通过工具定义端到端打到 mock 服务器（含 dry_run 默认预演）。
  *
  * 传输说明：首选 `spawn(node, [mock], { stdio: ['pipe','pipe','pipe'] })`。
@@ -215,7 +215,7 @@ if (!REAL_SPAWN) {
 }
 
 // ---------------------------------------------------------------------------
-// 3) 插件入口 + 8 个工具注册
+// 3) 插件入口 + 24 个工具注册（13 h3c + 11 hcl_bridge）
 // ---------------------------------------------------------------------------
 await check('lib/index.js 导出 name / inject / apply', async () => {
   assert.equal(plugin.name, 'dsh-h3clab')
@@ -244,7 +244,7 @@ const fakeCtx = {
 // ★ 自测绝不能碰用户真实的 <DSH_HOME>：apply() 会写实验层配置 JSON，
 //   所以这里把四个目录全部指到临时目录。
 const APPLY_TMP = mkdtempSync(join(tmpdir(), 'dsh-h3clab-apply-'))
-plugin.apply(fakeCtx, {
+const APPLY_CONFIG = {
   pythonCommand: process.execPath,
   serverPath: MOCK_SERVER,
   toolCallTimeoutMs: 5000,
@@ -252,13 +252,158 @@ plugin.apply(fakeCtx, {
   evidenceRoot: join(APPLY_TMP, 'evidence'),
   referencesDir: join(APPLY_TMP, 'refs'),
   stateDir: join(APPLY_TMP, 'state')
+}
+plugin.apply(fakeCtx, APPLY_CONFIG)
+
+await check('假 ctx 下 apply 注册全部 25 个工具（14 h3c + 11 hcl_bridge）', async () => {
+  assert.equal(captured.length, 25, `期望 25 个，实到 ${captured.length}`)
+  const names = captured.map(tool => tool.name).sort()
+  const expected = [...Object.keys(plugin.TOOL_MAPPING), ...plugin.BRIDGE_TOOL_NAMES].sort()
+  assert.deepEqual(names, expected)
+  assert.equal(new Set(names).size, names.length, '工具名必须唯一')
+  assert.ok(logs2.some(line => line.includes('已注册 14 个 H3C 工具')), '缺少 H3C 工具注册日志')
+  assert.ok(logs2.some(line => line.includes('已注册 11 个 HCL 控制面工具')), '缺少 HCL 控制面注册日志')
 })
 
-await check('假 ctx 下 apply 注册全部 13 个工具', async () => {
-  assert.equal(captured.length, 13, `期望 13 个，实到 ${captured.length}`)
-  const names = captured.map(tool => tool.name).sort()
-  assert.deepEqual(names, Object.keys(plugin.TOOL_MAPPING).sort())
-  assert.ok(logs2.some(line => line.includes('已注册 13 个 H3C 工具')), '缺少注册日志')
+/** 造一个能收集注册工具与日志的最小 ctx（用于降级路径）。 */
+function makeLiteCtx() {
+  const tools = []
+  const logs = []
+  return {
+    tools,
+    logs,
+    ctx: {
+      tools: { register: tool => tools.push(tool) },
+      logger: () => ({
+        debug: message => logs.push(`debug: ${message}`),
+        info: message => logs.push(`info: ${message}`),
+        warn: message => logs.push(`warn: ${message}`),
+        error: message => logs.push(`error: ${message}`)
+      }),
+      effect: body => { body(); return () => {} },
+      on: () => {}
+    }
+  }
+}
+
+await check('hclBridgeEnabled=false 时只注册 14 个 h3c 工具（且说明原因）', async () => {
+  const lite = makeLiteCtx()
+  plugin.apply(lite.ctx, { ...APPLY_CONFIG, hclBridgeEnabled: false })
+  assert.equal(lite.tools.length, 14, `期望 14 个，实到 ${lite.tools.length}`)
+  assert.ok(lite.tools.every(tool => !tool.name.startsWith('hcl_bridge_')),
+    '关掉控制面后不该有 hcl_bridge_* 工具')
+  assert.ok(lite.logs.some(line => line.includes('hclBridgeEnabled=false')), '缺少跳过原因日志')
+})
+
+await check('bridge_api.py 缺失时降级：14 个工具 + error 日志，不抛异常', async () => {
+  const lite = makeLiteCtx()
+  plugin.apply(lite.ctx, { ...APPLY_CONFIG, bridgeApiPath: join(APPLY_TMP, 'nope', 'bridge_api.py') })
+  assert.equal(lite.tools.length, 14, `期望 14 个，实到 ${lite.tools.length}`)
+  assert.ok(lite.logs.some(line => line.startsWith('error:') && line.includes('bridge_api.py')),
+    '缺少 bridge_api.py 缺失的 error 日志')
+  // 共享配置必须仍然完好
+  assert.ok(lite.tools.some(tool => tool.name === 'h3c_topology'))
+})
+
+await check('11 个 bridge 工具都带 output/presentCall/timeoutMs（真实 defineTool 校验）', async () => {
+  const bridge = captured.filter(tool => tool.name.startsWith('hcl_bridge_'))
+  assert.equal(bridge.length, 11)
+  for (const tool of bridge) {
+    assert.equal(tool.output.schema.type, 'object')
+    assert.deepEqual(tool.output.schema.required, ['text'])
+    assert.equal(typeof tool.output.render, 'function')
+    assert.equal(typeof tool.presentCall, 'function')
+    assert.ok(Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0, `${tool.name} 的 timeoutMs 非法`)
+  }
+  // 设备启停多了第二道同意：绑定工程（create_topology 可能清理遗留 VM）。
+  const start = bridge.find(tool => tool.name === 'hcl_bridge_device_start')
+  assert.ok(start.parameters.properties.allow_bind !== undefined, 'device_start 缺少 allow_bind 参数')
+  const stop = bridge.find(tool => tool.name === 'hcl_bridge_device_stop')
+  assert.ok(stop.parameters.properties.allow_bind !== undefined, 'device_stop 缺少 allow_bind 参数')
+})
+
+await check('面板白名单收窄：任意路径写类工具不开放给面板', async () => {
+  const panel = await import('./lib/panel.js')
+  assert.equal(panel.PANEL_TOOL_NAMES.length, 6, panel.PANEL_TOOL_NAMES)
+  for (const name of ['h3c_report', 'h3c_lab_state', 'h3c_memory_write'])
+    assert.ok(!panel.PANEL_TOOL_NAMES.includes(name), `${name} 不应在面板白名单里`)
+  for (const name of ['h3c_devices', 'h3c_topology', 'h3c_link_watch', 'h3c_memory_search', 'h3c_apply_plan', 'h3c_export_configs'])
+    assert.ok(panel.PANEL_TOOL_NAMES.includes(name), `面板白名单缺少 ${name}`)
+})
+
+await check('端口证据链：hcl_bridge_ports 走 JS 权威链（netstat 基址），不再 spawn python', async () => {
+  const fixture = join(HERE, 'test', 'fixtures', 'hclbridge.net')
+  let runCalls = 0
+  const fakeRun = async () => {
+    runCalls++
+    throw new Error('端口工具不应再调 python')
+  }
+  const fakeDiscovery = {
+    async discover() {
+      return {
+        ok: true,
+        enabled: true,
+        cached: false,
+        reason: '',
+        projects: [{
+          project: 'demo',
+          pid: 4321,
+          path: join(HERE, 'test', 'fixtures'),
+          base: 31000,
+          ports: [31001, 31002],
+          portCount: 2,
+          listening: []
+        }]
+      }
+    }
+  }
+  const tools = plugin.createHclBridgeTools(fakeRun, { netFile: fixture, discovery: fakeDiscovery })
+  const tool = tools.find(item => item.name === 'hcl_bridge_ports')
+  const value = await tool.execute({ net_file: fixture }, {})
+  assert.equal(runCalls, 0, 'hcl_bridge_ports 不应再 spawn python')
+  assert.match(value.text, /"source": "netstat"/)
+  assert.match(value.text, /"base": 31000/)
+  assert.match(value.text, /31001/)
+  assert.match(value.text, /console_port/)
+})
+
+await check('端口证据链：无 netstat 证据时明确标注「30000+device_id 推算」', async () => {
+  const fixture = join(HERE, 'test', 'fixtures', 'hclbridge.net')
+  const tools = plugin.createHclBridgeTools(async () => { throw new Error('不该调 python') }, {
+    netFile: fixture,
+    discovery: null
+  })
+  const tool = tools.find(item => item.name === 'hcl_bridge_ports')
+  const value = await tool.execute({ net_file: fixture }, {})
+  assert.match(value.text, /"source": "inferred"/)
+  assert.match(value.text, /没有 netstat 实测证据/)
+  assert.match(value.text, /30001/)
+})
+
+await check('常驻 hclbridged：参数构造 / 脚本路径 / 类导出（不 spawn）', async () => {
+  assert.equal(typeof plugin.HclBridgeDaemon, 'function')
+  assert.equal(plugin.daemonScriptPath(join(HERE, 'py', 'bridge_api.py')), join(HERE, 'py', 'hclbridged.py'))
+  const args = plugin.buildDaemonArgs({ netFile: 'D:\\lab\\a.net', hclHome: 'D:\\HCL', allowBind: true, idleMs: 60_000 })
+  assert.deepEqual(args.slice(0, 5), ['--net-file', 'D:\\lab\\a.net', '--hcl-home', 'D:\\HCL', '--allow-bind'])
+  assert.ok(args.includes('--idle-timeout'))
+  assert.equal(args[args.indexOf('--idle-timeout') + 1], '60')
+})
+
+await check('h3c_devices 显式 ports 时不触发 HCL 探测（旧版会白跑 powershell+netstat）', async () => {
+  let probes = 0
+  const discovery = plugin.createHclDiscovery({
+    platform: 'win32',
+    probe: () => {
+      probes++
+      return { ok: false, reason: '显式 ports 时不应探测', projects: [], probes: {} }
+    }
+  })
+  const fakeClient = { callToolText: async () => 'devices: fake' }
+  const tools = plugin.createH3cTools(fakeClient, { toolCallTimeoutMs: 5000, discovery })
+  const deviceTool = tools.find(item => item.name === 'h3c_devices')
+  const value = await deviceTool.execute({ ports: [2101] }, { signal: new AbortController().signal })
+  assert.equal(probes, 0, '显式 ports 时不该探测 HCL 工程')
+  assert.match(value.text, /devices: fake/)
 })
 
 await check('apply 把实验层配置写进临时目录（不碰用户真实的 <DSH_HOME>）', async () => {
@@ -300,7 +445,8 @@ await check('工具名 -> MCP 工具名映射正确', async () => {
     h3c_cfgdiff: 'hcl_cfgdiff',
     h3c_lab_state: 'hcl_lab_state',
     h3c_report: 'hcl_report',
-    h3c_memory_write: 'hcl_memory_write'
+    h3c_memory_write: 'hcl_memory_write',
+    h3c_export_configs: 'hcl_export_configs'
   })
 })
 
@@ -321,7 +467,20 @@ await check('presentCall.kind 使用 dsh-tools 声明的合法枚举值', async 
     h3c_cfgdiff: {},
     h3c_lab_state: {},
     h3c_report: {},
-    h3c_memory_write: { title: 't', body: 'b' }
+    h3c_memory_write: { title: 't', body: 'b' },
+    h3c_export_configs: { ports: [30006] },
+    // HCL 控制面（0.10.0 起并入）：参数按最小合法集合
+    hcl_bridge_status: {},
+    hcl_bridge_devices: {},
+    hcl_bridge_ports: { net_file: 'lab.net' },
+    hcl_bridge_lint: {},
+    hcl_bridge_bindings: {},
+    hcl_bridge_observed: {},
+    hcl_bridge_arity: { module: 'simware' },
+    hcl_bridge_probe: { module: 'simwareHCL', command: 'get_file_list' },
+    hcl_bridge_console: { port: 30001, command: 'display version' },
+    hcl_bridge_device_start: { device_id: 1 },
+    hcl_bridge_device_stop: { device_id: 1 }
   }
   for (const tool of captured) {
     const view = tool.presentCall(sample[tool.name])
@@ -457,7 +616,7 @@ await check('package.json 是合法的 dsh bundle', async () => {
   assert.equal(pkg.type, 'module')
   assert.equal(pkg.main, './lib/index.js')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
-  for (const entry of ['lib', 'scripts', 'cordis.patch.yml', 'CHANGELOG.md', 'README.md'])
+  for (const entry of ['lib', 'scripts', 'py', 'cordis.patch.yml', 'CHANGELOG.md', 'README.md'])
     assert.ok(pkg.files.includes(entry), `files 缺少 ${entry}`)
   for (const dep of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-tools', '@deepseek-ai/schemastery'])
     assert.ok(pkg.peerDependencies[dep], `peerDependencies 缺少 ${dep}`)
@@ -508,10 +667,33 @@ await check('resolveConfig 补全默认值（serverPath 默认指向包内 scrip
   assert.equal(plugin.resolveConfig({ serverPath: 'scripts/server.py' }).serverPath, resolved.serverPath)
 })
 
+await check('resolveConfig 补全 HCL 控制面配置（默认开、共享 pythonCommand/netFile）', async () => {
+  const resolved = plugin.resolveConfig({})
+  assert.equal(resolved.hclBridgeEnabled, true, '默认应启用 HCL 控制面（原 dsh-hclbridge）')
+  assert.equal(resolved.hclHome, '', 'hclHome 默认留空（不猜安装根）')
+  assert.equal(resolved.bridgeTimeoutMs, 60000)
+  assert.equal(resolved.bridgeDaemonIdleMs, 600000)
+  assert.equal(resolved.bridgeApiPath, resolve(HERE, 'py', 'bridge_api.py'))
+  assert.ok(existsSync(resolved.bridgeApiPath), '包内 py/bridge_api.py 应存在')
+  // 关闭开关：只有显式 false 才关
+  assert.equal(plugin.resolveConfig({ hclBridgeEnabled: false }).hclBridgeEnabled, false)
+  // 共享层：同一个 pythonCommand 与 netFile 同时供两层使用
+  const custom = plugin.resolveConfig({ pythonCommand: 'py', netFile: 'D:\\lab\\x.net', hclHome: 'D:\\HCL', bridgeTimeoutMs: 12345, bridgeDaemonIdleMs: 90000 })
+  assert.equal(custom.pythonCommand, 'py')
+  assert.equal(custom.netFile, 'D:\\lab\\x.net')
+  assert.equal(custom.hclHome, 'D:\\HCL')
+  assert.equal(custom.bridgeTimeoutMs, 12345)
+  assert.equal(custom.bridgeDaemonIdleMs, 90000)
+  // 相对路径按包根目录解析（与 serverPath 一致）
+  assert.equal(plugin.resolveConfig({ bridgeApiPath: 'py/bridge_api.py' }).bridgeApiPath, resolved.bridgeApiPath)
+})
+
 await check('cordis.patch.yml 暴露了实验层配置项', async () => {
   const yml = readFileSync(PATCH_YML, 'utf8')
   for (const key of ['host:', 'ports:', 'devices:', 'netFile:', 'evidenceRoot:',
-                     'referencesDir:', 'serverConfigPath:', 'stateDir:', 'env:'])
+                     'referencesDir:', 'serverConfigPath:', 'stateDir:', 'env:',
+                     'hclBridgeEnabled:', 'hclHome:', 'bridgeApiPath:', 'bridgeTimeoutMs:',
+                     'bridgeDaemonIdleMs:'])
     assert.match(yml, new RegExp(`^\\s+${key}`, 'm'), `patch 缺少 ${key}`)
   // netFile 必须留空：拓扑不能猜（D:\NET 下有十几个不同实验的 .net）
   assert.match(yml, /^\s+netFile: ''\s*$/m, 'netFile 默认必须为空字符串')
@@ -717,7 +899,10 @@ await check('schemastery Config 能被 StandardSchema 校验并补默认值', as
 // ---------------------------------------------------------------------------
 const { runPanelHostTests } = await import('./test/panel-host.test.mjs')
 const { runPanelClientTests } = await import('./test/panel-client.test.mjs')
-await runPanelHostTests(check, await import('./lib/panel.js'))
+await runPanelHostTests(check, {
+  ...(await import('./lib/panel.js')),
+  ...(await import('./lib/deliver.js'))
+})
 await runPanelClientTests(check, pathToFileURL(resolve(HERE, 'lib', 'client.js')).href)
 
 // ---------------------------------------------------------------------------

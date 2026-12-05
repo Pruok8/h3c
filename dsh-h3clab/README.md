@@ -1,13 +1,21 @@
-﻿# dsh-h3clab
+# dsh-h3clab
 
-> 版本 **0.9.0**。[CHANGELOG](./CHANGELOG.md)
+> 版本 **0.10.0**。[CHANGELOG](./CHANGELOG.md)
 
-DeepSeek Harness (DSH) 的 **H3C 实验自动化工具桥**：用 stdio 与一个 MCP 服务器通信，
-把它的 MCP 工具转成 **13 个 DSH 原生工具**（`h3c_*`），并带一个浏览器里的 **H3CLab 面板**。
+DeepSeek Harness (DSH) 的 **H3C 实验自动化工具桥**：一个插件包提供 **24 个 DSH 原生工具**
+和浏览器里的 **H3CLab 面板**：
+
+| 工具族 | 数量 | 底层 | 干什么 |
+|---|---|---|---|
+| `h3c_*` | 13 | stdio MCP → `scripts/server.py` | 设备侧：配置下发、校验、记忆、报告 |
+| `hcl_bridge_*` | 11 | 一次性 `python py/bridge_api.py` | HCL 控制面：端口推算、设备/VM 状态、RPC 探测、`.net` 体检 |
+
+> **0.10.0 起 `dsh-hclbridge` 已并入本包**：只安装 `dsh-h3clab` 一个插件就够了，
+> 不要再单独安装 `dsh-hclbridge`（同时装会出现 11 个同名工具）。
 
 本包**不实现任何设备驱动**——telnet 控制台、Comware 提示符处理、拓扑解析、记忆检索
-全部由 MCP 服务器（`scripts/server.py`）负责；插件只负责启动/握手/转发/错误转译，
-以及**把配置变成服务器能读的 JSON**。
+全部由 MCP 服务器（`scripts/server.py`）负责；HCL 控制面逻辑在 `py/hclbridge/`。
+插件只负责启动/握手/转发/错误转译，以及**把配置变成服务器能读的 JSON**。
 
 - 包类型：DSH Profile Bundle（`package.json` 里声明 `dsh.bundle.patch`）。
 - 运行时依赖：只有 Node 内置模块；`@deepseek-ai/*` 为 peerDependencies（由 DSH 宿主提供）。
@@ -18,7 +26,7 @@ DeepSeek Harness (DSH) 的 **H3C 实验自动化工具桥**：用 stdio 与一�
 ```
 DSH / Cordis
 └── dsh-h3clab (lib/index.js: export name / inject=['tools'] / apply(ctx, config))
-    ├── lib/config.js           桥接层 + 实验层的配置解析与校验
+    ├── lib/config.js           桥接层 + 实验层 + HCL 控制面层的配置解析与校验
     │   └── writeServerConfig() 实验层 -> <DSH_HOME>/h3clab/server-config.json（内容不变不重写）
     ├── McpStdioClient          一个长生命周期实例，首次调用时懒启动
     │   └── spawn(pythonCommand, [serverPath], { stdio: ['pipe','pipe','pipe'],
@@ -28,11 +36,24 @@ DSH / Cordis
     │        · stdout 只解析 JSON；stderr 转发到日志，并保留最后 20 行
     │          附在启动失败/子进程退出的错误里（不然只看到一句"退出 code=2"）
     │        · 超时/取消/子进程退出 -> kill + 让在途请求可读失败 -> 下次调用重新 spawn+握手
-    └── 13 × defineTool(...)     显式声明参数（不从 MCP 动态拉 schema）
+    │        · **单飞派发**：同一时刻只有一条请求真的写进 python（server.py 本身单线程串行）；
+    │          排队请求超时只失败自己、**不会 kill 共享子进程**（0.10.0 修，旧版会打断别人的真下发）
+    ├── 13 × defineTool(h3c_*)
+    ├── lib/hcl-discover.js      HCL 工程探测（异步 execFile，不阻塞事件循环；显式 ports 时跳过）
+    └── lib/hclbridge/          HCL 控制面（原 dsh-hclbridge，0.10.0 并入）
+        ├── index.js            registerHclBridgeTools()：缺 api / 定义抛错时只告警、不拖累 h3c_*
+        ├── run.js              spawn(python, ['py/bridge_api.py', tool, json]) 一次性调用
+        ├── ports.js            ★ 端口**唯一证据链**（JS 解析 .net + netstat 实测；h3c_* 共用）
+        ├── daemon.js           ★ 常驻 hclbridged 的客户端（绑定会话；start/stop 真下发）
+        └── 11 × defineTool(hcl_bridge_*)
+                                 · 只读工具（status/devices/ports/lint/bindings/observed/arity/probe）
+                                 · 写工具（console/device_start/device_stop）**默认 dry-run**；
+                                   start/stop 真下发需 `allow_write` + `allow_bind`（走常驻 daemon）
 ```
 
 **配置只有一条通路**：插件 config → `server-config.json` → 环境变量 `H3C_MCP_CONFIG`
 → `server.py` 的 `load_config()`。不需要再手工维护 `h3c_lab_mcp.json`（但仍兼容）。
+HCL 控制面那 11 个工具不经过这条通路：它们直接读插件 config（共享 `pythonCommand` 与 `netFile`）。
 
 ## 目录
 
@@ -41,14 +62,26 @@ dsh-h3clab/
   package.json             name/version/type=module/main + dsh.bundle.patch + dsh.client + peerDependencies
   cordis.patch.yml         - insert: [ - id/name: dsh-h3clab / config: {...} ]（含全部配置项注释）
   lib/index.js             Cordis host 入口：name / inject / apply / writeServerConfig / settings 覆盖
-  lib/config.js            Config(schemastery) + resolveConfig + buildServerConfig
+  lib/config.js            Config(schemastery) + resolveConfig + buildServerConfig（含 HCL 控制面层配置）
   lib/panel.js             ★ 面板 host 侧：/h3clab/api 路由（把面板动作转成 ctx.tools.execute）
-  lib/client.js            ★ 面板 client 半边：手写 lazy-CJS bundle，注册进 settings.section
-  lib/mcp-client.js        ★ stdio MCP 客户端（换行分隔 JSON-RPC、握手、超时、懒重启、stderr 留痕、脚本变更重载）
-  lib/tools.js             13 个工具定义 + DSH 名 -> MCP 名映射
-  lib/hcl-discover.js      ★ HCL 工程/控制台端口自动发现（窗口标题 + netstat；分层置信度 + 连错工程反验）
+  lib/client.js            ★ 面板 client 半边：手写 lazy-CJS bundle，注册进 settings.section；
+                           中央面板是可配置的实验看板（阶段时间线/需求矩阵/分层图/限制）
+  lib/mcp-client.js        ★ stdio MCP 客户端（换行 JSON-RPC、握手、超时、懒重启、**单飞派发队列**、stderr 留痕、脚本变更重载）
+  lib/tools.js             13 个 h3c_* 工具定义 + DSH 名 -> MCP 名映射
+  lib/hclbridge/           ★ HCL 控制面（0.10.0 从 dsh-hclbridge 并入）
+    index.js               注册 11 个 hcl_bridge_* 工具；缺 api/定义抛错时只告警、不拖累 h3c_*
+    run.js                 一次性 `python py/bridge_api.py <tool> <json>`：UTF-8、超时、AbortSignal
+    tools.js               11 个工具定义（真 defineTool：output/presentCall/timeoutMs；失败抛错）
+    ports.js               ★ 端口唯一证据链（JS 解析 .net + netstat 实测基址 + 槽位候选）
+    daemon.js              ★ 常驻 hclbridged 客户端（握手 / 一行 JSON 请求 / 懒启动 / 卸载清理）
+  lib/hcl-discover.js      ★ HCL 工程/控制台端口自动发现（**异步**窗口标题 + netstat；分层置信度 + 连错工程反验）
   lib/port-lock.js         ★ 控制台 per-port 进程内互斥锁（同端口串行、等锁超时给可读错误）
   lib/platform-notes.js    ★ 内置已知平台回显常量（O_INTRA / display vrrp / undo 不带编号 / M-LAG / IRF）
+  py/bridge_api.py         HCL 控制面的一次性 JSON 入口（原 dsh-hclbridge）
+  py/hclbridged.py         ★ 常驻 daemon 入口：绑定一次工程，之后 TCP 一行一 JSON 收命令
+  py/hclbridge/daemon.py   ★ daemon 的库（bind 推导 / 协议处理 / idle 退出 / 只走 VERIFIED 命令）
+  py/cli.py                HCL 控制面的命令行入口（status/devices/lint/ports…，调试用）
+  py/hclbridge/            HCL 逆向出来的 RPC 总线 / 日志判定 / 拓扑解析 / 安全写策略
   scripts/server.py        随包发布的 MCP 服务器快照（node scripts/sync-all.mjs 生成）
   scripts/hcldrv.py        server.py 依赖的控制台驱动（同上）
   scripts/sync-all.mjs     ★ 三副本同步 + 一致性校验（--check）
@@ -58,13 +91,21 @@ dsh-h3clab/
   test/mock-protocol.mjs   mock 的协议实现（与内存流 child 共用）
   test/in-process-child.mjs 受限沙箱下的内存流 child（自测回退传输）
   test/fixtures/lab.net    hcl_topology 探针用的最小 .net 拓扑
+  test/fixtures/hclbridge.net  HCL 控制面 lint/ports 用的最小 .net 拓扑（格式完整）
+  test/hclbridge_selftest.py  HCL 控制面离线自测（56 项，不需要 HCL）
+  test/hclbridged_selftest.py 常驻 hclbridged 离线自测（87 项：bind 解析 / 协议 / TCP / idle）
+  test/hclbridge-smoke.mjs    HCL 控制面冒烟（真加载 + 真跑只读工具）
+  test/hclbridge-integration.test.mjs 集成验收（真 defineTool + 假 run，31 项，不 spawn python）
+  test/hclbridge-daemon.test.mjs 常驻 daemon 的 JS 客户端离线测试（12 项，注入假 spawn/connect）
+  test/mcp-client-queue.test.mjs 单飞派发/排队超时不误杀子进程（6 项，真 spawn mock）
   test/panel-host.test.mjs   面板 host 路由测试（假 req/res，含安全边界）
   test/panel-client.test.mjs 面板 client 半边测试（假 ModuleLoader + 假 React）
   test/hcl-discover.test.mjs 端口自动发现测试（假 runner，不碰真机）
   test/port-lock.test.mjs    互斥锁测试（串行/超时/取消/半途失败要还锁）
   test/platform-notes.test.mjs 平台回显常量测试（含断言正则不会“永远通过”）
   references/platform-echo.md 已知平台回显特性（带证据来源，写断言前先读）
-  selftest.mjs             插件自测（105 项断言）
+  references/hclbridge-findings.md HCL 逆向的逐条证据（F-1…F-20，原 dsh-hclbridge）
+  selftest.mjs             插件自测（120 项断言）
 ```
 
 MCP 服务器的**真源**在同一个 git 仓库的 `mcp-server\` 目录（2026-09-30 从
@@ -72,7 +113,14 @@ MCP 服务器的**真源**在同一个 git 仓库的 `mcp-server\` 目录（2026
 `test_config.py`（配置层回归，44 项）、`test_session.py`（视图状态机，28 项）、
 `selftest.py`、`mockdev.py`。
 
-## 13 个工具
+## 24 个工具（13 个 `h3c_*` + 11 个 `hcl_bridge_*`）
+
+| 工具族 | 底层 | 能力 | 安全默认 |
+|---|---|---|---|
+| 13 × `h3c_*` | stdio MCP → `scripts/server.py` | 设备配置/校验/记忆/报告 | 只有 `h3c_apply_plan` 改设备，且默认 dry-run |
+| 11 × `hcl_bridge_*` | 一次性 `python py/bridge_api.py` | HCL 的端口/设备/VM/RPC 证据/`.net` 体检 | 写操作默认 dry-run；`probe(带 args)`/`arity(include_mutating)`/`console` 需显式 `allow_write` |
+
+### 13 个 `h3c_*`（设备侧）
 
 | DSH 工具 | 参数 | 副作用 | MCP 原名 |
 |---|---|---|---|
@@ -117,6 +165,57 @@ MCP 服务器的**真源**在同一个 git 仓库的 `mcp-server\` 目录（2026
 - 每个工具 `execute` 都有 try/catch，任何异常都转成 `h3c_xxx 调用失败：…` 的可读失败。
 - 参数是**静态声明**：改动 `server.py` 的参数时必须同步 `lib/tools.js`
   （selftest 里有一条断言专门盯这个——13 个工具的参数名逐个核对，漏了就红）。
+
+### 11 个 `hcl_bridge_*`（HCL 控制面，0.10.0 并入）
+
+原独立插件 `dsh-hclbridge`，现在收进本包。它们**不走 MCP**：每次调用起一个
+`python py/bridge_api.py <tool> <json>`，跑完即退（不留连接/僵尸/锁）。
+
+| 工具 | 类型 | 参数要点 | 干什么 |
+|---|---|---|---|
+| `hcl_bridge_status` | read | `net_file?` | 安装根、活着的 RPC 端口、模块→进程、工程绑定、设备与 VM 总览 |
+| `hcl_bridge_devices` | read | `net_file?` | device_id → 名称 → 控制台端口 → 是否连得上 → VM 状态 |
+| `hcl_bridge_ports` | read | `net_file?`、`project?`、`bases?` | **端口唯一证据链**：JS 解析 .net + netstat 实测基址（不再调 python） |
+| `hcl_bridge_lint` | read | `net_file?` / `net_files?` | `.net` 体检：id 重复/缺失、裸名冲突、链路不对称、MAC 重复…… |
+| `hcl_bridge_bindings` | read | — | 工程 → topo 槽位（避免"连到别的工程的设备上"） |
+| `hcl_bridge_observed` | read | — | HCL 自己派发过的命令清单（模块→命令→次数） |
+| `hcl_bridge_arity` | read | `module`、`include_mutating?`、`allow_write?` | **安全**探参数个数（不带参数发命令，服务端在参数校验处拒绝） |
+| `hcl_bridge_probe` | read | `module`、`command`、`args?`、`allow_write?` | 发一条 RPC 命令并读回服务端判定（默认不带参数） |
+| `hcl_bridge_console` | execute | `port`(30001-33999)、`command`、`timeout?`、`allow_write?` | 在控制台端口跑一条 CLI 命令 |
+| `hcl_bridge_device_start` | execute | `device_id`、`allow_write?`、`allow_bind?` | 启动设备；dry-run 只要 `allow_write`，真下发还要 `allow_bind`（常驻绑定会话） |
+| `hcl_bridge_device_stop` | execute | `device_id`、`allow_write?`、`allow_bind?` | 停止设备；同上 |
+
+**安全模型（与 `h3c_*` 对齐后的样子）：**
+
+1. **写操作默认 dry-run**。`device_start/stop` 不带 `allow_write` 只回显
+   `1 simware start <id> 0` 这样的确切命令**和它的证据来源**，不发出去。
+2. **真下发需要第二道同意 `allow_bind`**：一次性 python 进程没有工程会话（`create_topology`
+   握手），只会回 228。真下发改由**常驻 hclbridged** 在绑定会话上下发；而绑定会重新注册
+   工程，服务端可能清理该工程的遗留 VM（未完全验证），所以必须显式 `allow_bind: true`。
+3. **只发被验证过的命令**。命令表（`py/hclbridge/control.py` 的 `VERIFIED`）里每条都
+   标明来源；daemon 的 `send` 也只接受表内命令并要求 `allow_write` —— 表外命令一律拒绝。
+4. **`probe` 带 `args` 必须显式 `allow_write`**：不带 args 时服务端在参数校验处拒绝
+   （安全）；带上 args 就可能真的执行（服务端 100）。
+5. **`arity include_mutating` 也必须 `allow_write`**：它依赖「参数校验先于执行」
+   这一**假设**（只在一条命令上观测到），不是证明。
+6. **`console` 只放行 30001-33999 的 HCL 控制台端口**，且 `display/show/ping/...`
+   之外的疑似改状态命令需要 `allow_write=true`。
+7. **失败绝不伪装成功**：`ok:false`、或服务端判定没执行（`acted:false`，例如 228）时，
+   工具**抛错**。
+
+**已知边界（诚实版）：**
+
+- **`hclbridged` 的绑定路径尚未在真机验证**（本机开发时 HCL 未运行）：代码能启动、协议与
+  离线测试通过，但「真实 `create_topology` 绑定已打开工程 + bound_as 校验 + start 回 100」
+  需要你在有 HCL 的机器上验一次。绑定失败会以可读错误返回（含服务端实际绑到了什么）。
+- **绑定有风险**：`create_topology` 会 `tryCleanLeftVMs`，重注册一个**已在运行**的工程可能
+  清理它的遗留 VM（findings 里标为未实测）。所以真下发要 `allow_write` + `allow_bind` 两道同意；
+  不确定时用 HCL GUI 启动设备。
+- 建设备/连线能力仍**没有**以工具形式暴露（`provision.py` / `cli.py` 留给脚本）。
+- **端口证据链已统一**：`hcl_bridge_ports` 与 `h3c_devices` 现在共用 JS 的
+  `hcl-discover`（netstat 实测 > 30000+id 推算），`hcl_bridge_devices` 也接收同一个
+  base 并在 `port_source` 标注 `live` / `base` / `vm` / `none`。python 侧只保留 `lint`（结构体检）
+  与 `devices`（控制台连测）。**端口以 netstat 实测为准**，槽位 ports 只是候选。
 
 ### HCL 工程端口自动发现（**别硬编码 `30000+id`**）
 
@@ -305,9 +404,12 @@ python bench_tokens.py --lines 500,2000,10000 --net-file D:\NET\...\xxx.net
 
 | 座位 | 在哪 | 做什么 |
 |---|---|---|
-| `sidebar.panellist` | **侧边栏图标**（H3CLab） | 点一下打开下面的实时面板 |
-| `main`（key = `h3clab`） | 中央面板 | **实时操作**：左栏 agent 每次工具调用的流水，右栏最新一次下发的逐条命令 + 设备回显。1.5 s 刷新、可暂停 |
+| `sidebar.panellist` | **侧边栏图标**（H3CLab） | 点一下打开下面的实验看板 |
+| `main`（key = `h3clab`） | 中央面板 | **H3CLab 实时操作（可视化为先）**：指标带（设备/命令/需求/断言/限制 + 阶段进度）、9 个建设阶段的时间线（目标 → 做了什么 → 关键证据，状态色区分「已完成 / 配置完成但受平台限制」）、16 条需求矩阵、网络分层图、平台限制清单；**原始流水默认收起**，底部实时条显示「工具调用 N 条 · 证据文件」，点「展开原始流水」才回到左流水/右回显的两栏视图。2 s 刷新、可暂停 |
 | `settings.section` | 设置 → H3CLab | 5 个页签的操作面板（下表） |
+
+> 看板内容来自 `lib/client.js` 里的 `LAB` 常量（阶段/需求/分层/限制都是它）——
+> 换一个实验只改这一处，页面本身仍然不碰设备。
 
 > `main` 的 key 必须等于 `sidebar.panellist` 的 id —— 官方对 `main` 的说明就是
 > "Central panel selected by sidebar entry id"，自测里有断言盯着这一致性。
@@ -322,14 +424,43 @@ python bench_tokens.py --lines 500,2000,10000 --net-file D:\NET\...\xxx.net
 | 记忆库 | 调 `h3c_memory_search`，带 `any` 与 `max` |
 | 配置 | 编辑 `netFile` / `ports` / `devices` / `evidenceRoot` / `referencesDir` / `stateDir`，保存即生效 |
 
+**交付物：实验做完之后（0.11.0）**：面板页脚点「生成交付物」（或跑
+`node scripts/deliver-cli.mjs`），会产出同一个目录：
+`configs/<设备>.cfg`（原样可粘回设备）、`configs/<设备>.annotated.cfg`（逐段中文注释）、
+`实验报告.md` / `实验报告.html` / `实验报告.docx`（概述 / 设备清单 / 地址规划 / 需求对照 /
+阶段证据 / 验证结果 / 逐台要点 / 限制 / 交付清单）、`配置说明/<设备>.docx`（每台的 Word 配置说明）、
+`验证报告.txt`、`export.json`。Word 输出需要 `python-docx`（DSH 自带运行时已内置；
+也可 `pip install python-docx` 或设 `H3CLAB_DOCX_PYTHON` 指定解释器），找不到时自动跳过、不报错。
+`--from-dir <目录>` 可以拿已保存的配置离线重建，不碰设备。
+
+**看板的数据从哪来（0.10.6）**：三层。
+① **运行日志自动生成** —— `server.py` 每次真实下发/验收往 `<stateDir>/board-events.jsonl`
+追加一条结构化事件（每台设备几条命令、几个报错、有没有 save、验收几过几挂），面板
+`GET /h3clab/api/board` 把它变成「建设阶段」卡片 + 顶部指标，**不需要任何人写文案**；
+② **`<stateDir>/lab-board.json`（人工声明，可选）** —— 标题 / 需求矩阵 / 网络分层 / 平台限制
+这些"日志推不出来的语义"写在这里，面板 2s 轮询、保存即生效，不用改代码；
+③ 内置 `LAB` 常量只做兜底。页头有「看板数据：…」标签，直接告诉你当前用的是哪一种。
+
 **实时操作的数据从哪来**：MCP 服务器为每次工具调用追加一行到
 `<stateDir>/activity.jsonl`；每次下发的逐条命令 + 回显落在
 `<evidenceRoot>/<时间戳>/<设备>.txt`。面板 host 路由 `GET /h3clab/api/activity`
 把两者的尾部一起返回。只想在浏览器里看、不想重启 DSH 的话，
 `scripts/live_view.py` 是个独立小页面（同两份数据源，只用标准库）。
 
+**「正在执行哪条命令」从哪来**（0.10.2）：`server.py` 在真正下发/查询时，会把
+`$ <命令>` **先写后执行**到 `<evidenceRoot>/<时间戳>/live-<设备>.txt`，每写一行立刻
+flush；面板 host 路由 `GET /h3clab/api/live` 只认 `live-` 前缀的文件、每个文件只读
+**尾部 32KB**、目录扫描结果缓存 400ms，所以客户端按 **100ms** 轮询也只是本地读几个小
+文件（最多 12 台 × 32KB ≈ 每秒几十 KB），不会明显吃 CPU。多台并发下发时，看板顶部
+按最近更新排序给出设备选择器（`跟随最新` + 每台一个 chip：名称 / 端口 / 第几条），
+点哪个看哪个。
+
+> 实时操作台的三个刷新档位在页面上就能切（100ms / 300ms / 1s / 2s），也能暂停；
+> 数据只在被选中的那台设备上渲染，页面上限 12 台。
+
 > **客户端 bundle 的改动需要刷新页面或重启 DSH**：`patchReload: live` 管的是 host 半边；
-> 客户端 bundle 只在 `pnpm run dev:web` 跑着的时候才热更。
+> 客户端 bundle 只在 `pnpm run dev:web` 跑着的时候才热更。`server.py` 的改动则要等
+> MCP 的 python 子进程重启（保存一次面板设置就会重启它，或直接重启 DSH）。
 
 ### 为什么是这个形状
 
@@ -392,6 +523,12 @@ lib/client.js  --fetch /h3clab/api/call-->  lib/panel.js  --ctx.tools.execute-->
     serverConfigPath: ''
     stateDir: ''
     env: {}
+    # ---- HCL 控制面层（原 dsh-hclbridge，0.10.0 并入）----
+    hclBridgeEnabled: true
+    hclHome: ''
+    bridgeApiPath: ''
+    bridgeTimeoutMs: 60000
+    bridgeDaemonIdleMs: 600000
 ```
 
 | 键 | 默认 | 说明 |
@@ -409,6 +546,14 @@ lib/client.js  --fetch /h3clab/api/call-->  lib/panel.js  --ctx.tools.execute-->
 | `serverConfigPath` | `<DSH_HOME>\h3clab\server-config.json` | 上面几项被写成 JSON 放在哪 |
 | `stateDir` | `<DSH_HOME>\h3clab` | 配置快照（`h3c_cfgdiff`）与 lab 状态文件放哪；面板覆盖写在同目录的 `settings.json` |
 | `env` | `{}` | 额外注入 python 子进程的环境变量（如 `H3C_MCP_DEBUG_DUMP`） |
+| `hclBridgeEnabled` | `true` | 关掉只注册 13 个 `h3c_*`（最小安装/隔离排查用） |
+| `hclHome` | `''` | HCL 安装根；留空 => python 侧运行时解析。**刻意不给默认值**（机器相关） |
+| `bridgeApiPath` | 包内 `py/bridge_api.py` | HCL 控制面入口；相对路径按**包根目录**解析 |
+| `bridgeTimeoutMs` | `60000` | 单次 `hcl_bridge_*` 调用超时；超时会 kill python 子进程 |
+| `bridgeDaemonIdleMs` | `600000` | 常驻 `hclbridged` 空闲退出时间；写设备期间保持绑定会话 |
+
+`pythonCommand` 与 `netFile` 是**两层共享**的：13 个 `h3c_*` 与 11 个 `hcl_bridge_*`
+用同一个 python、同一个默认拓扑，不需要各配一份。
 
 `<DSH_HOME>` = `$DSH_HOME`，没设就是 `~/.dsh`。相对路径一律按**包根目录**解析。
 
@@ -432,6 +577,9 @@ python scripts\server.py --list-tools     # 工具清单
 
 ## 安装
 
+**只装这一个包。** 0.10.0 起 `dsh-hclbridge` 已并入本包，不需要再单独安装
+（两个都装会出现 11 个同名 `hcl_bridge_*` 工具）。
+
 ```powershell
 # 1) 先打包服务器快照（把上游 server.py 同步进来）
 node scripts/sync-all.mjs
@@ -439,6 +587,23 @@ node scripts/sync-all.mjs
 # 2) 装进 profile（web profile 用 CLI；desktop profile 只能手工，见下）
 dsh plugin --profile web add D:\DSH\NET\dsh-h3clab
 ```
+
+从旧版升级（曾经单独装过 `dsh-hclbridge`）时，profile 里要删三处：
+
+```diff
+  "dependencies": {
+    "dsh-h3clab": "link:D:/DSH/NET/dsh-h3clab",
+-   "dsh-hclbridge": "link:D:/DSH/NET/h3clab-bridge"
+  },
+  "dsh": { "profile": { "bundles": [
+    "dsh-h3clab",
+-   "dsh-hclbridge"
+  ] } } }
+```
+
+再删掉 `profiles\<name>\node_modules\dsh-hclbridge` 这个 junction（不删也不致命，
+但留着容易误以为它在生效），然后**重启 DSH**。原来写在 `dsh-hclbridge` 名下的
+配置（`hclHome` 等）挪到 `dsh-h3clab` 的 config 里即可。
 
 ## 三副本同步
 
@@ -462,15 +627,34 @@ node scripts/sync-all.mjs --check      # 只校验；有漂移退 2（适合接�
 ## 自测与验证
 
 ```powershell
-node selftest.mjs                        # 插件自测：105 项（含面板 host + client、端口发现、互斥锁、平台回显）
+node selftest.mjs                        # 插件自测：120 项（含面板 host+client/CSRF、异步端口发现、互斥锁、24 工具注册）
+node test/hclbridge-integration.test.mjs # 集成验收：真 defineTool + 假 run，31 项（不 spawn python）
+node test/hclbridge-daemon.test.mjs      # 常驻 hclbridged 的 JS 客户端：12 项（注入假 spawn/connect）
+node test/hclbridge-smoke.mjs            # HCL 控制面冒烟：真 defineTool + 真跑只读工具（需 python）
+node test/mcp-client-queue.test.mjs      # 单飞派发/排队超时不误杀共享 python：6 项（真 spawn mock）
+python test/hclbridge_selftest.py        # HCL 控制面离线自测：56 项（不需要 HCL）
+python test/hclbridged_selftest.py       # 常驻 daemon 离线自测：87 项（bind 解析/协议/TCP/idle）
 cd ..\dsh-h3c-lab\mcp-server
 python test_config.py                    # 配置层回归：45 项
-python test_labtools.py                  # 13 个工具离线回归：66 项（含批量并发与 diff 截断）
-python test_session.py                   # 视图状态机：44 项
+python test_labtools.py                  # 13 个工具离线回归：139 项（含 CRLF 注入回归）
+python test_session.py                   # 视图状态机：181 项
 python selftest.py                       # 上游服务器自测
 python bench_tools.py --ports 30001,30006,30009,30014,30015,30016   # 真机只读基准
 python verify_plan_loop.py --ports 30014,30015,30016 --names R2,模拟终端,FTP服务器  # 真机闭环
 powershell -File ..\..\dsh-h3clab\scripts\probe-server.ps1   # 真实 server.py 的协议冒烟
+```
+
+### 实测结果（0.10.0，2026-10-17，本机）
+
+```
+node selftest.mjs                        -> 120 通过 / 0 失败（真实子进程 + pipe stdio）
+node test/hclbridge-integration.test.mjs -> 31 通过 / 0 失败（真 defineTool + 假 run）
+node test/hclbridge-daemon.test.mjs      -> 12 通过 / 0 失败（假 spawn/connect）
+node test/hclbridge-smoke.mjs            -> 14 通过 / 0 失败（24 工具注册 + ports/lint/bindings + dry-run 计划）
+node test/mcp-client-queue.test.mjs      -> 6 通过 / 0 失败（真 spawn mock）
+python test/hclbridge_selftest.py        -> 56 通过 / 0 失败
+python test/hclbridged_selftest.py       -> 87 通过 / 0 失败
+python test_labtools.py（上游）           -> 139 通过 / 0 失败（含 14 条 CRLF 注入回归）
 ```
 
 ### 实测结果（2026-09-30，本机）
@@ -569,8 +753,17 @@ h3c_report(topology,state) -> 写出 3139 字节的 Markdown 报告
 - 两个工具写**本地**文件：`h3c_lab_state`（状态 JSON）与 `h3c_memory_write`（记忆库）。
   两者写入前都会备份成 `<文件>.bak-<时间戳>`；`h3c_memory_write` 默认 `dry_run: true`。
   `h3c_cfgdiff` 会往 `<stateDir>/snapshots/` 写快照文件，`h3c_report` 会往证据目录写报告。
-- 面板 API（`/h3clab/api`）是**同源**路由，依赖页面自带的会话 Cookie；它只代理本插件的
-  `h3c_*` 工具（白名单之外的请求 403），真下发还要求 `confirm: "REAL"`。请求体上限 1 MB。
+- 面板 API（`/h3clab/api`）**自己校验同源**：`Origin` 必须与 `Host` 一致（或缺失）、
+  `Sec-Fetch-Site` 不得为 `cross-site`、POST 必须带 `Content-Type: application/json`
+  （跨站表单因此打不进来）。面板白名单**只有 5 个工具**（`h3c_devices` / `h3c_topology` /
+  `h3c_link_watch` / `h3c_memory_search` / `h3c_apply_plan`）：`h3c_report` /
+  `h3c_lab_state` / `h3c_memory_write` 这类带任意路径写参数的工具**不开放**给面板；
+  真下发 `h3c_apply_plan` 还要求 `confirm: "REAL"`。请求体上限 1 MB。
+  ★ 0.10.0 修：此前 DSH 的 webServer 并不替插件路由鉴权，README 里"依赖会话 Cookie"
+  的说法不成立（同类插件都该自己补这层）。
+- **控制台命令必须是单行**：`h3c_run` / `apply_plan` 计划 / `h3c_verify` 清单里的命令含
+  `\r`、`\n` 或任意 C0 控制字符时**直接拒绝**（不做清洗——清洗会变成另一条命令）。
+  这堵的是「白名单只看首 token，命令里塞 `\r\nreboot` 就能注入」的洞。
 - 命中 `DESTRUCTIVE_RE` 的命令（`reboot`、`reset saved-configuration`、`format`、
   `restore factory`）**拒绝下发并明确报错**，绝不自动答 `Y`。
 - 子进程只执行你配置的 `pythonCommand` + `serverPath`；环境变量继承当前进程并强制
@@ -579,8 +772,15 @@ h3c_report(topology,state) -> 写出 3139 字节的 Markdown 报告
   附在失败信息里。
 - **超时、调用被取消、子进程退出都会 kill python 子进程**：正在进行的设备命令会被中断，
   设备侧可能停在命令中途——这是"宁可断连也不静默"的取舍，重建连接由下一次调用负责。
-- 本插件不做鉴权、不做沙箱、不校验目标设备：工具的能力边界 = `server.py` 本身。
-  **不要把 `serverPath` 指向不可信的脚本。**
+- **11 个 `hcl_bridge_*` 的安全边界**：写操作（`device_start/stop`）默认 dry-run；
+  `hcl_bridge_probe` 带 `args`、`hcl_bridge_arity` 的 `include_mutating`、
+  `hcl_bridge_console` 的疑似改状态命令，都必须显式 `allow_write=true`；
+  `console` 只接受 `30001-33999` 的 HCL 控制台端口；`bridge_api.py` 返回
+  `ok:false` 或服务端判定 `acted:false` 时工具抛错，不伪装成功。
+- HCL 控制面工具会把 `net_file` / `hcl_home` 原样交给 python；不要指向不可信的
+  文件/目录（`hclHome` 只用于定位 HCL 安装、日志与进程）。
+- 本插件不做鉴权、不做沙箱、不校验目标设备：工具的能力边界 = `server.py` 与
+  `py/bridge_api.py` 本身。**不要把 `serverPath` / `bridgeApiPath` 指向不可信的脚本。**
 - 不实现 Content-Length 分帧（只发/只按换行分隔解析）；服务器反向请求统一回 `-32601`；
   不提供 MCP resources / prompts。
 
@@ -590,8 +790,10 @@ h3c_report(topology,state) -> 写出 3139 字节的 Markdown 报告
    仓库副本 `D:\DSH\NET\dsh-h3c-lab\dsh-h3clab`。改完必须跑 `node scripts/sync-all.mjs`，
    否则仓库里是旧的。
 2. 参数是静态声明：`server.py` 参数变化需手工同步 `lib/tools.js`（selftest 有断言兜底）。
-3. 单实例、单子进程：所有工具调用共用一个 python 进程，服务器串行处理；
-   并发调用在客户端各自排队（每个请求有独立 id 与超时）。
+3. 单实例、单子进程：所有工具调用共用一个 python 进程，服务器串行处理。
+   0.10.0 起客户端**单飞派发**（同一时刻只有一条请求写进 python）：排队请求的超时从入队
+   起算，超时只失败自己、**不会 kill 共享子进程**；已派发请求超时仍会 kill 并让队列失败。
+   代价是多工具并发时后来者可能更早报「排队超时」——这与 server.py 单线程的真实行为一致。
 4. `h3c_run` 的 `timeout` 语义是"秒"，与 `toolCallTimeoutMs`（毫秒，客户端）不同。
 5. 参数名 `plan_json` / `checklist_json` 虽然叫 `*_json`，但 `server.py` 读的是**文件路径**
    （不是内联 JSON 文本）；工具描述里已写明"PATH"，请传绝对路径。
@@ -603,6 +805,16 @@ h3c_report(topology,state) -> 写出 3139 字节的 Markdown 报告
    需要重启 DSH 后才能确认。
 9. `h3c_memory_write` 只**追加**到已有文件，不会新建知识库；`gotcha` 不指定 `section`
    时会落在文件末尾最后那个 `## 分类` 之下（会提示是哪个分类）。
+10. **控制台命令必须是单行**：`h3c_run` / `apply_plan` / `h3c_verify` 里含 CR/LF 或控制字符
+    的命令会被拒绝（0.10.0 安全修复）。`hcldrv.Console.command()` 本身仍原样发送——以后新增
+    「用户字符串直接写控制台」的入口必须自己调用 `_check_single_line()`。
+11. **`hclbridged` 真机绑定路径未验证**：代码与离线测试通过，但真实工程绑定、start/stop 回 100
+    需要真机 HCL 验一次；绑定有清理遗留 VM 的风险（见「11 个 hcl_bridge_*」的已知边界）。
+12. **端口证据链已统一**（0.10.0）：`hcl_bridge_ports` 不再调 python，和 `h3c_devices` 共用
+    `hcl-discover` 的实测/推算逻辑；`hcl_bridge_devices` 接收同一个 base 并在 `port_source`
+    标注来源。python 侧只剩 `lint`（结构体检）与 `devices`（控制台连测）。
+13. HCL 控制面**只支持 Windows**（用 `ctypes.wintypes` 读进程/日志）；非 Windows 上
+    `h3c_*` 工具仍可用，11 个 `hcl_bridge_*` 会失败。
 
 ## 本机安装现状（2026-09-30）
 
@@ -619,6 +831,10 @@ cmd /c mklink /J "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-h3clab
 
 `web` profile 里也装了一份，供 `dsh web --profile web` 使用。两处都是 junction，
 改 `D:\DSH\NET\dsh-h3clab` 源码即同时生效。
+
+**0.10.0 起**：`web` profile 只装 `dsh-h3clab` 一个包；原来单独安装的 `dsh-hclbridge`
+已从 `dependencies` 与 `dsh.profile.bundles` 里移除（它的 11 个工具已并入本包，
+同时装会出现同名工具）。`desktop` profile 本来就只装本包，重启后即获得 24 个工具。
 
 ### `hcl_apply_plan` 的视图与确认行为
 
@@ -770,8 +986,10 @@ BR-SW 到底有没有三层），根因是**同一事实写在 `DESIGN.md`、任
 
 ## 变更记录
 
-见 [CHANGELOG.md](./CHANGELOG.md)。当前版本 **0.9.0**（自测里有一条断言盯着
+见 [CHANGELOG.md](./CHANGELOG.md)。当前版本 **0.10.0**（自测里有一条断言盯着
 `package.json` 的 `version` 与 CHANGELOG 最新版本一致，防止漂移）。
+0.10.0 的主题：把 `dsh-hclbridge` 整体并入本包（单包安装、24 个工具），并顺手修掉
+「工具定义缺 output 导致真实 DSH 加载失败」「失败伪装成功」「面板 API 无 CSRF 防线」等问题。
 
 ## 相关
 

@@ -858,6 +858,120 @@ def test_verify_attempts_retry(tmp: Path, cfg_env: dict) -> None:
             pass
 
 
+def test_run_command_injection(tmp: Path, cfg_env: dict) -> None:
+    """h3c_run 只读白名单的 CR/LF 注入防护（2026-10-17 安全修复的回归）。
+
+    漏洞形态：只读白名单只看首个 token，`display version\\r\\nreboot\\r\\nY`
+    能通过"只读"校验，把 reboot + 确认 Y 一起写进设备控制台。修复后这类命令
+    必须在**碰设备之前**被拒绝，且正常单条命令的行为完全不变。
+    """
+    import importlib.util
+
+    old_cfg = os.environ.pop("H3C_MCP_CONFIG", None)
+    try:
+        spec = importlib.util.spec_from_file_location("h3c_server_security_under_test", SERVER)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if old_cfg is not None:
+            os.environ["H3C_MCP_CONFIG"] = old_cfg
+
+    # 1) 校验函数：换行/回车/控制字符一律拒绝；正常单行命令放行
+    for bad, label in [
+        ("display version\r\nreboot", "CRLF"),
+        ("display version\nreboot", "LF"),
+        ("display version\rreboot", "CR"),
+        ("display version\n", "末尾换行"),
+        ("display version\x00", "NUL"),
+        ("display version\x1b[31m", "ESC"),
+    ]:
+        why = mod._check_single_line(bad)
+        check("注入防护：%s 被拒绝" % label,
+              isinstance(why, str) and "拒绝执行" in why, repr(why))
+    check("注入防护：正常单条命令放行", mod._check_single_line("display version") is None)
+    check("注入防护：带设备管道过滤的单条只读命令放行",
+          mod._check_single_line("display current-configuration | include bgp") is None)
+
+    # 2) hcl_run_command：CRLF 在连接设备之前就被拒绝（连接器一次都没被调用）
+    connects = []
+    real_connect = mod._connect
+    real_to_user_view = mod._to_user_view
+
+    def fake_connect(*args, **kwargs):
+        connects.append(1)
+        raise AssertionError("拒绝路径不应该连接设备")
+
+    mod._connect = fake_connect
+    try:
+        text = mod.tool_hcl_run_command({"port": 30001, "command": "display version\r\nreboot"})
+    finally:
+        mod._connect = real_connect
+    check("注入防护：hcl_run_command 拒绝 CRLF 且不连接设备",
+          "拒绝执行" in text and "换行" in text and connects == [], text[:300])
+
+    # 3) 首 token 是 display、第二段是 reboot：一次下发都不许发生（假 session 发送数=0）
+    class _Recorder:
+        text = "<H3C>"
+
+        def __init__(self):
+            self.sent = []
+
+        def command(self, line, timeout=None):
+            self.sent.append(line)
+            return "ok"
+
+        def send_raw(self, data):
+            self.sent.append(data)
+
+        def close(self):
+            pass
+
+    fake = _Recorder()
+    mod._connect = lambda *args, **kwargs: fake
+    mod._to_user_view = lambda con, timeout: None
+    try:
+        text = mod.tool_hcl_run_command({"port": 30001,
+                                         "command": "display version\r\nreboot\r\nY"})
+        check("注入防护：CRLF 形态一次下发都没有（假 session 发送数=0）",
+              fake.sent == [] and "拒绝执行" in text,
+              "sent=%r text=%s" % (fake.sent, text[:200]))
+        # 4) 正常命令仍然放行，且只发一条（没有第二条）
+        fake.sent.clear()
+        text = mod.tool_hcl_run_command({"port": 30001, "command": "display version"})
+        check("注入防护：正常单条 display version 仍然放行且只发一条",
+              fake.sent == ["display version"] and "display version" in text,
+              "sent=%r text=%s" % (fake.sent, text[:300]))
+    finally:
+        mod._connect = real_connect
+        mod._to_user_view = real_to_user_view
+
+    # 5) apply_plan 的逐条命令（_Session.run）同样拒绝 CRLF，且不下发
+    class _NoSend:
+        text = "<H3C>"
+
+        def command(self, line, timeout=None):
+            raise AssertionError("不应下发：%r" % (line,))
+
+        def send_raw(self, data):
+            raise AssertionError("不应下发：%r" % (data,))
+
+    out, err = mod._Session(_NoSend()).run("display version\r\nreboot")
+    check("注入防护：apply_plan 的单条命令带 CRLF 被拒且不下发",
+          out == "" and isinstance(err, str) and "拒绝" in err, "err=%r" % (err,))
+
+    # 6) hcl_verify 清单里的 CRLF 命令：记 VERIFY_ERROR（未判定）而不是 FAIL，且不下发
+    res = mod._run_check(_NoSend(), {"cmd": "display version\nreboot"}, 5)
+    check("注入防护：verify 清单里的换行命令被拒（ERROR 而非 FAIL）且不下发",
+          res.get("status") == mod.VERIFY_ERROR and "拒绝" in (res.get("detail") or ""),
+          repr(res))
+
+    # 7) MCP 端到端：真子进程里的 hcl_run_command 也拒绝（离线，不需要 HCL）
+    text = mcp_call("hcl_run_command",
+                    {"port": 30001, "command": "display version\r\nreboot"}, cfg_env)
+    check("注入防护（MCP 端到端）：hcl_run_command 返回拒绝文本",
+          "拒绝执行" in text and "换行" in text, text[:400])
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="h3clab-labtools-"))
     try:
@@ -884,6 +998,7 @@ def main() -> int:
         test_verify_attempts_retry(tmp, cfg_env)
         test_cfgdiff_detail_modes(tmp, cfg_env)
         test_run_truncation(tmp, cfg_env)
+        test_run_command_injection(tmp, cfg_env)
         test_apply_plan_dry_run(tmp, cfg_env)
         test_apply_plan_precheck(tmp, cfg_env)
         test_allow_destructive_wiring(tmp, cfg_env)

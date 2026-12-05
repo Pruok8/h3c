@@ -1,7 +1,7 @@
 {
   "name": "dsh-h3clab",
-  "version": "0.9.0",
-  "description": "H3C (HCL) lab automation for DeepSeek Harness: 13 native h3c_* tools bridged from a stdio MCP server, plus a browser settings panel.",
+  "version": "0.11.2",
+  "description": "H3C (HCL) lab automation for DeepSeek Harness: 13 native h3c_* tools bridged from a stdio MCP server, 11 hcl_bridge_* HCL-control-plane tools (merged from dsh-hclbridge — no separate install), plus a browser settings panel.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
@@ -12,11 +12,15 @@
     "./client": {
       "default": "./lib/client.js"
     },
+    "./hclbridge": {
+      "default": "./lib/hclbridge/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
     "scripts",
+    "py",
     "test",
     "references",
     "cordis.patch.yml",
@@ -59,16 +63,22 @@
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-tools": "^0.1.5-rc.2 || ^0.2.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.1.5-rc.2 || ^0.2.0-rc.2 || ^0.2.1-rc.2",
     "@deepseek-ai/schemastery": "^3.18.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2",
     "@deepseek-ai/schemastery": "^3.18.2"
   },
   "scripts": {
     "selftest": "node selftest.mjs",
+    "selftest:hclbridge": "python test/hclbridge_selftest.py",
+    "selftest:hclbridged": "python test/hclbridged_selftest.py",
+    "smoke:hclbridge": "node test/hclbridge-smoke.mjs",
+    "test:integration": "node test/hclbridge-integration.test.mjs",
+    "test:daemon": "node test/hclbridge-daemon.test.mjs",
+    "test:mcp-queue": "node test/mcp-client-queue.test.mjs",
     "sync-all": "node scripts/sync-all.mjs",
     "check-sync": "node scripts/sync-all.mjs --check",
     "sync-server": "node scripts/sync-server.mjs"

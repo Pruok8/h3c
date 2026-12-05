@@ -46,3 +46,18 @@
         stateDir: ''
         # 额外注入 python 子进程的环境变量。
         env: {}
+
+        # ---- HCL 控制面层（0.10.0 起，原 dsh-hclbridge 并入本包）----
+        # 关掉它就只注册 13 个 h3c_* 工具（最小安装/隔离排查用）；默认开。
+        # 只用安装 dsh-h3clab 一个包即可，**不需要**再装 dsh-hclbridge。
+        hclBridgeEnabled: true
+        # HCL 安装根。留空 => python 侧运行时解析
+        # （HCL_HOME -> 运行中进程的镜像路径 -> 候选目录）。
+        # ★ 刻意留空：这台机器是 D:\HCL，换一台就不一定了，写死会在别的机器上静默走错。
+        hclHome: ''
+        # bridge_api.py 路径。留空 => 包内 py/bridge_api.py。相对路径按【包根目录】解析。
+        bridgeApiPath: ''
+        # 单次 hcl_bridge_* 调用超时（毫秒）。
+        bridgeTimeoutMs: 60000
+        # 常驻 hclbridged 的空闲退出时间（毫秒）；写设备（start/stop）需要它保持绑定会话。
+        bridgeDaemonIdleMs: 600000

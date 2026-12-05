@@ -19,6 +19,7 @@ import {
   PORT_SOURCE_CONFIDENCE,
   PORT_SOURCES,
   createHclDiscovery,
+  defaultCommandRunner,
   formatProjects,
   parseHclWindowTitle,
   parseNetTopology,
@@ -169,7 +170,7 @@ export async function runHclDiscoverTests(check, deps) {
         netstatFixture(17580, Array.from({ length: 20 }, (_, index) => 31001 + index))
       ].join('\r\n')
     })
-    const result = probeHclProjects({ runner })
+    const result = await probeHclProjects({ runner })
     assert.equal(result.ok, true, result.reason)
     assert.equal(result.projects.length, 2)
     const lab4 = result.projects.find(item => item.project === 'lab4_ts')
@@ -185,20 +186,20 @@ export async function runHclDiscoverTests(check, deps) {
   })
 
   await check('HCL 工程：探测失败一律返回可读原因，绝不抛异常（非 Windows / 没开 HCL / 命令失败）', async () => {
-    const boom = probeHclProjects({ runner: () => { throw new Error('powershell 不存在') } })
+    const boom = await probeHclProjects({ runner: () => { throw new Error('powershell 不存在') } })
     assert.equal(boom.ok, false)
     assert.match(boom.reason, /列 HCL 工程窗口失败.*powershell 不存在/)
     assert.deepEqual(boom.projects, [])
 
-    const noWindow = probeHclProjects({ runner: () => '' })
+    const noWindow = await probeHclProjects({ runner: () => '' })
     assert.equal(noWindow.ok, false)
     assert.match(noWindow.reason, /未发现 SimwareClient 工程窗口/)
 
-    const noPorts = probeHclProjects({ runner: (command) => (command === 'netstat' ? '' : windowsFixture()) })
+    const noPorts = await probeHclProjects({ runner: (command) => (command === 'netstat' ? '' : windowsFixture()) })
     assert.equal(noPorts.ok, false)
     assert.match(noPorts.reason, /没有任何工程在监听控制台端口/)
 
-    const netstatBoom = probeHclProjects({
+    const netstatBoom = await probeHclProjects({
       runner: (command) => {
         if (command === 'netstat')
           throw new Error('netstat 被禁用')
@@ -209,7 +210,7 @@ export async function runHclDiscoverTests(check, deps) {
     assert.match(netstatBoom.reason, /netstat 执行失败/)
 
     const nonWindows = createHclDiscovery({ platform: 'linux', probe: () => { throw new Error('不该被调用') } })
-    const skipped = nonWindows.discover()
+    const skipped = await nonWindows.discover()
     assert.equal(skipped.ok, false)
     assert.equal(skipped.enabled, false)
     assert.match(skipped.reason, /只在 Windows 可用/)
@@ -225,43 +226,43 @@ export async function runHclDiscoverTests(check, deps) {
       log: () => {},
       probe: () => ({ ok: true, reason: '', projects, probes: {} })
     })
-    assert.equal(discovery.discover().cached, false)
-    assert.equal(discovery.discover().cached, true, 'TTL 内应命中缓存')
+    assert.equal((await discovery.discover()).cached, false)
+    assert.equal((await discovery.discover()).cached, true, 'TTL 内应命中缓存')
     assert.equal(discovery.probeCount, 1)
     clock += 11_000
-    assert.equal(discovery.discover().cached, false, 'TTL 过后应重新探测')
+    assert.equal((await discovery.discover()).cached, false, 'TTL 过后应重新探测')
     assert.equal(discovery.probeCount, 2)
-    discovery.discover({ force: true })
+    await discovery.discover({ force: true })
     assert.equal(discovery.probeCount, 3)
     discovery.invalidate()
-    discovery.discover()
+    await discovery.discover()
     assert.equal(discovery.probeCount, 4)
   })
 
   await check('HCL 工程：按工程名选端口（含 #N 取第 N 台；未命中会强制刷新一次）', async () => {
     const projects = twoProjectDiscoveryProjects()
     const discovery = fakeDiscovery(projects)
-    const all = discovery.select('mylab20')
+    const all = await discovery.select('mylab20')
     assert.equal(all.ok, true)
     assert.deepEqual(all.ports.slice(0, 3), [31001, 31002, 31003])
     assert.equal(all.ports.length, 20)
 
-    const third = discovery.select('mylab20#3')
+    const third = await discovery.select('mylab20#3')
     assert.equal(third.ok, true)
     assert.deepEqual(third.ports, [31003])
     assert.equal(third.port, 31003)
 
-    const prefix = discovery.select('mylab')
+    const prefix = await discovery.select('mylab')
     assert.equal(prefix.ok, true)
     assert.equal(prefix.project.project, 'mylab20')
     assert.match(prefix.reason, /前缀唯一匹配/)
 
-    const tooMany = discovery.select('mylab20#99')
+    const tooMany = await discovery.select('mylab20#99')
     assert.equal(tooMany.ok, false)
     assert.match(tooMany.reason, /只发现 20 个控制台端口/)
 
     const before = discovery.probeCallCount()
-    const missing = discovery.select('nosuchlab')
+    const missing = await discovery.select('nosuchlab')
     assert.equal(missing.ok, false)
     assert.match(missing.reason, /没有名为 "nosuchlab" 的 HCL 工程/)
     assert.equal(discovery.probeCallCount(), before + 1, '未命中应强制刷新一次（工程可能是刚打开的）')
@@ -270,9 +271,9 @@ export async function runHclDiscoverTests(check, deps) {
   await check('HCL 工程：按 netFile 目录匹配工程；不匹配时不乱认', async () => {
     const projects = twoProjectDiscoveryProjects()
     const discovery = fakeDiscovery(projects)
-    const hit = discovery.selectByNetFile('D:\\DSH\\NET\\lab20\\mylab20.net')
+    const hit = await discovery.selectByNetFile('D:\\DSH\\NET\\lab20\\mylab20.net')
     assert.equal(hit.project.project, 'mylab20')
-    const miss = discovery.selectByNetFile('D:\\DSH\\NET\\lab9\\x.net')
+    const miss = await discovery.selectByNetFile('D:\\DSH\\NET\\lab9\\x.net')
     assert.equal(miss.project, null)
     assert.match(miss.reason, /没有工程的路径与/)
   })
@@ -324,12 +325,12 @@ export async function runHclDiscoverTests(check, deps) {
     for (const item of topology.devices)
       expected[String(item.port)] = item.name
 
-    const explicit = planDevicePorts({ explicitPorts: [2001], discovery, netFile: 'D:\\other\\x.net', topology: { ...topology, expected } })
+    const explicit = await planDevicePorts({ explicitPorts: [2001], discovery, netFile: 'D:\\other\\x.net', topology: { ...topology, expected } })
     assert.equal(explicit.source, PORT_SOURCES.EXPLICIT)
     assert.deepEqual(explicit.ports, [2001])
 
     // netFile 指向 mylab20 → netstat 实测（31001+）压过 30000+id 推算。
-    const byNetstat = planDevicePorts({ discovery, netFile: 'D:\\DSH\\NET\\lab20\\mylab20.net', topology: { ...topology, expected } })
+    const byNetstat = await planDevicePorts({ discovery, netFile: 'D:\\DSH\\NET\\lab20\\mylab20.net', topology: { ...topology, expected } })
     assert.equal(byNetstat.source, PORT_SOURCES.NETSTAT)
     assert.equal(byNetstat.ports[0], 31001)
     assert.equal(byNetstat.ports.length, 20)
@@ -337,7 +338,7 @@ export async function runHclDiscoverTests(check, deps) {
     assert.equal(byNetstat.expected['31001'], 'BR-PE', '反验期望值要跟着实际端口（工程基址 31000）走')
 
     // 没有发现器 → 退回 device_id 推算（并标出这是候选）。
-    const inferred = planDevicePorts({ discovery: null, netFile: 'D:\\x\\x.net', topology: { ...topology, expected } })
+    const inferred = await planDevicePorts({ discovery: null, netFile: 'D:\\x\\x.net', topology: { ...topology, expected } })
     assert.equal(inferred.source, PORT_SOURCES.INFERRED)
     assert.deepEqual(inferred.ports, [30001, 30004])
     assert.match(inferred.candidates[0].reason, /只是候选/)
@@ -346,7 +347,7 @@ export async function runHclDiscoverTests(check, deps) {
     // 注意：只有在**推算出来的端口也不属于任何已打开工程**时才判“疑似连错工程”
     // （这里是 mylab20 的 31001+，而推算得到 30001/30004 → 真的不在里面）。
     const onlyLab20 = fakeDiscovery(twoProjectDiscoveryProjects().filter(item => item.project === 'mylab20'))
-    const mismatch = planDevicePorts({ discovery: onlyLab20, netFile: 'D:\\DSH\\NET\\lab9\\x.net', topology: { ...topology, expected } })
+    const mismatch = await planDevicePorts({ discovery: onlyLab20, netFile: 'D:\\DSH\\NET\\lab9\\x.net', topology: { ...topology, expected } })
     assert.equal(mismatch.source, PORT_SOURCES.INFERRED)
     assert.equal(mismatch.suspectedWrongProject, true, '推算端口不在任何已发现工程段内 → 疑似连错工程')
     assert.match(mismatch.note, /路径都不符/)
@@ -354,9 +355,91 @@ export async function runHclDiscoverTests(check, deps) {
 
     // 推算端口恰好落在**另一个**已打开工程（lab4_ts 30001+）里时不算“疑似”，
     // 但仍要提示 netFile 与已打开工程路径不符 —— 让人自己确认到底该连哪个工程。
-    const both = planDevicePorts({ discovery, netFile: 'D:\\DSH\\NET\\lab9\\x.net', topology: { ...topology, expected } })
+    const both = await planDevicePorts({ discovery, netFile: 'D:\\DSH\\NET\\lab9\\x.net', topology: { ...topology, expected } })
     assert.equal(both.suspectedWrongProject, false)
     assert.match(both.note, /路径都不符/)
+  })
+
+  await check('HCL 工程：显式 ports 时跳过探测（不再白跑 powershell+netstat）', async () => {
+    let probes = 0
+    const discovery = createHclDiscovery({
+      platform: 'win32',
+      probe: () => {
+        probes++
+        return { ok: true, reason: '', projects: twoProjectDiscoveryProjects(), probes: {} }
+      }
+    })
+    const explicit = await planDevicePorts({ explicitPorts: [2001, 2002], discovery, netFile: 'D:\\DSH\\NET\\lab20\\mylab20.net' })
+    assert.equal(explicit.source, PORT_SOURCES.EXPLICIT)
+    assert.deepEqual(explicit.ports, [2001, 2002])
+    assert.equal(probes, 0, '显式 ports 非空时不应触发任何 HCL 探测')
+    assert.equal(discovery.probeCount, 0)
+    assert.deepEqual(explicit.projects, [], '跳过探测时 projects 为空（不编造工程信息）')
+
+    // 没有显式 ports → 照常探测，缓存/TTL 语义不变。
+    const planned = await planDevicePorts({ discovery, netFile: 'D:\\DSH\\NET\\lab20\\mylab20.net' })
+    assert.equal(probes, 1)
+    assert.equal(planned.source, PORT_SOURCES.NETSTAT)
+    assert.equal(planned.project.project, 'mylab20')
+  })
+
+  await check('HCL 工程：异步 discover 注入兼容（同步返回照收；没有返回值给清晰错误）', async () => {
+    // 旧式/测试替身：discover() 同步直接返回对象 —— await 一个非 Promise 值，语义不变。
+    const syncDiscovery = {
+      discover: () => ({ ok: true, reason: '', projects: twoProjectDiscoveryProjects(), probes: {} })
+    }
+    const plan = await planDevicePorts({ discovery: syncDiscovery, netFile: 'D:\\DSH\\NET\\lab20\\mylab20.net' })
+    assert.equal(plan.source, PORT_SOURCES.NETSTAT)
+    assert.equal(plan.project.project, 'mylab20')
+
+    // 把异步 discover 当同步用（什么都没返回）→ 可读错误，不静默猜端口。
+    await assert.rejects(
+      () => planDevicePorts({ discovery: { discover: () => undefined } }),
+      /没有返回结果.*await discovery\.discover\(\)/
+    )
+    await assert.rejects(
+      () => planDevicePorts({ discovery: {} }),
+      /缺少 discover\(\)/
+    )
+  })
+
+  await check('HCL 工程：外部命令异步执行（execFile），失败可读且探测期间不阻塞事件循环', async () => {
+    assert.equal(defaultCommandRunner.constructor.name, 'AsyncFunction', 'defaultCommandRunner 必须是 async 函数（不能再用同步外部命令阻塞事件循环）')
+    // 失败路径：不存在的可执行文件 → 异步 reject（含命令名），而不是同步抛出。
+    const pending = defaultCommandRunner('dsh-h3clab-no-such-command-xyz', [], { timeoutMs: 2_000 })
+    assert.ok(pending instanceof Promise, 'defaultCommandRunner 必须返回 Promise')
+    await assert.rejects(
+      () => pending,
+      error => error instanceof Error && /dsh-h3clab-no-such-command-xyz/.test(error.message),
+      '失败应以可读 Error reject（含命令名）'
+    )
+
+    // 成功路径 + 非阻塞：真起一个约 150ms 的子进程，期间 10ms 定时器必须持续跳。
+    // （宿主禁止 spawn pipe 的受限沙箱里 EPERM，跳过这条断言而不是误报失败。）
+    let ticks = 0
+    let spawnBlocked = false
+    const timer = setInterval(() => { ticks++ }, 10)
+    const started = Date.now()
+    try {
+      const text = await defaultCommandRunner(process.execPath, ['-e', 'setTimeout(() => {}, 150)'], { timeoutMs: 5_000 })
+      assert.equal(text, '')
+    }
+    catch (error) {
+      if (/EPERM|not permitted|沙箱/i.test(error instanceof Error ? error.message : String(error)))
+        spawnBlocked = true
+      else
+        throw error
+    }
+    finally {
+      clearInterval(timer)
+    }
+    if (spawnBlocked) {
+      console.log('        （跳过真实子进程断言：宿主禁止 spawn pipe）')
+      return
+    }
+    const elapsed = Date.now() - started
+    assert.ok(elapsed >= 100, `子进程应执行约 150ms（实到 ${elapsed}ms）`)
+    assert.ok(ticks >= 3, `异步执行期间定时器应持续触发（${elapsed}ms 内实到 ${ticks} 次）→ 事件循环没有被阻塞`)
   })
 
   await check('HCL 工程：反验（verified / suspect / unverified / unreachable）', async () => {

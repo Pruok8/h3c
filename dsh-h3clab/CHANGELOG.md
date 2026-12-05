@@ -3,6 +3,313 @@
 本文件记录 `dsh-h3clab` 的版本变更。版本号同时写在 `package.json` 的 `version` 里
 （自测有一条断言盯着两者一致，防止漂移）。
 
+## [0.11.2] - 2026-10-26
+
+**主题：配置总览改成"配置排版"，不再满屏 `#` 和长横线。**
+
+反馈：`配置总览.docx` 里 `#` 太多、分隔行太大，不如单台的「配置说明」好看。根因：总览当时是
+先把 15 台配置塞进 Markdown 代码块再转 Word —— 代码块会**原样保留** `#` 注释行和
+`# ---------- 段名 ----------` 的长横线。
+
+改法：
+- `md2docx.py` 新增 `--configs-json` 模式：多台设备合成一份 Word，但**按配置模式渲染**
+  （和单台配置说明完全一致）：段名做成 `▍段名`（9.5pt 加粗、深蓝），注释行灰色小字 8.5pt，
+  配置行等宽 9pt，原配置里的裸 `#` 变成段落间隔；顺带跳过 `.annotated.cfg` 顶部的
+  「设备/导出/说明」抬头（逐台重复是噪音，还会带出反引号里的 `#`）。
+- 实测同一份总览：`#` 出现 **15 → 0**，6 个以上连横线 **15 → 0**，段名标记 622 处（`▍全局` 这种小标题）。
+- 单台 `配置说明/<设备>.docx` 同步受益（同一个渲染函数），抬头也已经去掉重复说明。
+- 自测仍是 **134 条全过**。
+
+## [0.11.1] - 2026-10-26
+
+**主题：交付物全部出 Word（.docx）。**
+
+- 新增 `scripts/md2docx.py`（只依赖 python-docx）：
+  - `--md 实验报告.md` → 排版好的 Word（标题分级、表格带表头底纹、代码块等宽+浅底纹、列表/引用）；
+  - `--config X.annotated.cfg` → 每台设备的**Word 配置说明**（注释行灰色小字、配置行等宽，段落紧排）。
+- `lib/deliver.js`：
+  - `findDocxPython()` 自动找能 `import docx` 的解释器：
+    `H3CLAB_DOCX_PYTHON` → DSH 自带运行时（含 python-docx 1.2.0）→ PATH 里的 python；
+  - 交付包里新增 `实验报告.docx` 和 `配置说明/<设备>.docx`（15 台 = 15 份）；
+  - 找不到 python-docx 时**不报错**，跳过 Word 并提示装哪个包（md/html 照常）。
+- 面板文案与 CLI 输出都带上 Word 路径与份数。
+- 自测：新增 1 条（真跑转换、校验 .docx 是 zip 且文件都在），合计 **134 条全过**。
+
+## [0.11.0] - 2026-10-26
+
+**主题：实验做完了，一键出「配置文件 + 注释 + 实验报告」。**
+
+场景：这类实验最终是要交付的（自用存档 / 交给客户）。以前靠我手工拼文档，
+每台设备的配置、每段的中文说明、验证结论各写一遍，慢且容易漏。现在流水线化：
+
+- **新工具 `h3c_export_configs`**（只读）：并发导出每台设备的
+  `display current-configuration` + `display version`，落盘 `configs/<设备>.cfg`
+  和 `export.json` 清单；**全文进文件、不进上下文**。
+- **`lib/deliver.js`**：
+  - `annotateConfig()` —— 90+ 条规则给配置逐段加中文注释（VLAN/接口/OSPF/BGP/
+    VRRP/ACL/IPsec/NAT/QoS/DHCP/SNMP/telnet…），认不出来的原样保留、绝不编；
+  - `buildReport()` —— 9 个章节：概述 / 设备清单 / 地址规划（从配置里抠）/
+    需求对照（看板）/ 实施阶段与证据 / 验证结果 / 逐台配置要点 / 已知限制 / 交付清单；
+  - `reportToHtml()` —— 同时产一份带样式的 HTML，客户不装 Markdown 阅读器也能看（Word 可直接打开）。
+- **面板一键**：页脚「生成交付物」按钮 → `POST /h3clab/api/deliver`，
+  成功后直接把输出目录显示在页脚上。
+- **CLI（不依赖 DSH）**：`node scripts/deliver-cli.mjs [--out DIR] [--ports …] [--checklist 清单.json]`
+  真机导出；`--from-dir <目录>` 用已保存的配置离线重建；`--no-board` 不套看板。
+- 交付目录结构：`configs/<设备>.cfg`（原样）+ `configs/<设备>.annotated.cfg`（带注释）
+  + `实验报告.md` + `实验报告.html` + `验证报告.txt` + `export.json`。
+- 一台设备都没导出来时**直接报错**（不生成空报告），错误里带第一条失败原因。
+- 自测：新增 8 条（注释规则、地址/特性提取、报告 9 章节、/deliver 全链路落盘、
+  离线重建去重、HTML 转换、空导出的报错），合计 **133 条全过**。
+
+## [0.10.7] - 2026-10-18
+
+**主题：看板重做视觉层 —— 一屏之内，能滚动，直接给结论。**
+
+反馈："建设阶段不能向下滚动，而且不美观、不直接"。根因：整页是一条长流，
+外层容器固定高度 + 内容只增不滚 → 下面的内容看不到。做法：
+
+- **页面不再整页滚动**：根容器 `height:100% / max-height:calc(100dvh-64px) / overflow:hidden`，
+  只有该滚的地方自己滚（左侧阶段导航、右侧阶段详情、需求网格、分层图、限制列表各自 `overflow-y:auto`）。
+- **从"长列表"改成"导航 + 详情"**：左边是 7 个阶段的紧凑 stepper（点谁看谁，当前步高亮），
+  右边是选中阶段的详情（目标 / 要点 / 证据），带「‹ 上一步 / 第 N/M 步 / 下一步 ›」。
+- **4 个页签取代垂直堆叠**：建设阶段(7) · 需求(10/12) · 网络分层 · 限制(3)。
+  页签上直接写数量，点开就是结论，不用往下翻。
+- **指标带压成一行胶囊**：10 台 / 433 命令 / 7 对邻居 / 3 个子接口 / 16 断言，一眼扫完。
+- **实时操作台压紧**：设备 chips 单行横向滚动、回显 3 行、内边距减半（依然常驻顶部，因为它是"现在在干什么"）。
+- 需求/限制用 ✓/! 圆点 + 数量，配色跟阶段状态一致（绿=完成、橙=受限）。
+
+自测：客户端断言按新结构更新（页签文案、阶段导航点击后详情切换、流水开关文案），合计 **125 条全过**。
+
+## [0.10.6] - 2026-10-18
+
+**主题：看板不再写死 —— 运行日志自动长阶段，语义内容放 `lab-board.json`（改文件即可）。**
+
+用户问得很对：「看板内容是啥意思，每次都是写死的？不能实时更新吗」。之前确实是我手写
+`LAB` 常量，换个实验就得改代码 + 刷新。这版改成**三层数据源**：
+
+1. **运行日志自动生成**（默认）—— `server.py` 每次真实下发 / 验收都往
+   `<stateDir>/board-events.jsonl` 追加一条**结构化事件**：
+   `apply`（计划、每台设备几条命令、几个报错、有没有 save、证据目录）、
+   `verify`（清单、PASS/FAIL/未判定）。面板 `GET /h3clab/api/board` 读它，自动长成
+   「建设阶段」卡片和顶部指标（设备数 / 命令数 / 报错数 / 下发次数 / 验收结果 / 已保存台数）。
+   **一条命令都不用写人话，看板自己会变。**
+2. **`lab-board.json`（人工声明，可选）** —— 标题、需求矩阵、网络分层、平台限制这些
+   "日志推不出来的语义"写在这个文件里；面板 2s 轮询，改完**保存即生效**，不用改代码、不用刷新。
+   文件里没写的字段自动回落到运行日志 / 内置默认。
+3. **内置 LAB**（最后的兜底）—— 连日志都没有时给个示例。
+
+配套改动：
+- `readBoard()`：读 `lab-board.json` + `board-events.jsonl`（坏行跳过、500ms 缓存），
+  并算出 `derived`（按端口去重设备数、命令/报错合计、最近验收 PASS/FAIL）。
+- 面板页头新增「看板数据：…」小标签，一眼看出当前是哪种数据源。
+- 自动模式下没有声明就没有「需求矩阵」那一段（不再显示上个实验的残留）。
+- 自测：新增 2 条 host 断言（声明+日志合并 / 纯自动模式），合计 **125 条全过**。
+
+> `lab-board.json` 是"每个实验一份"的文件，放在 `stateDir`（默认 `~/.dsh/h3clab/`）下。
+> 换实验要做的只有两件事：写一份 `lab-board.json`，然后照常下发/验收 —— 阶段和指标自己长。
+
+## [0.10.5] - 2026-10-18
+
+**主题：看板跟着当前实验走 + 实时台在没有 host 重载时也能显示。**
+
+实测反馈：切到新工程（`hcl_a9c04a904105`）后，面板顶部「实时操作台」一直空白，
+下面「建设阶段」还是上一个工程（hcl_2015）的描述。两个根因、两个修法：
+
+- **看板内容原本是硬编码**：`LAB` 常量写死了 hcl_2015 的 9 阶段 / 16 需求。现在把 `LAB`
+  换成当前实验（A 组：10 台设备、5 阶段、10 条检查、4 层图、2 条限制），并且需求矩阵标题
+  改成按 `LAB.reqs.length` 动态生成 —— 以后换实验只改 `LAB` 这一处（或者给 `/board` 留口子）。
+- **`/live` 路由还没生效**（host 侧代码在进程内，刷新页面只换客户端 bundle）：客户端加了
+  **降级视图** —— `/live` 不可用时用 `/activity`（老路由，早就有）里最新证据文件的尾部，
+  拼出一台“最近操作”的设备（设备名 + 最后一条 `$ 命令` + 回显），顶部用琥珀色写清
+  “降级模式，重启 DSH 后恢复逐命令视图”，不再是一片空白。
+- 页头加构建标记（`0.10.5 · live-board`）：看一眼就知道浏览器加载的是哪一版 bundle。
+
+> 彻底生效需要**重启一次 DSH**（host 侧插件重新装配，`/live` 才会挂上）。
+> python 侧早就在写 `live-*.txt`（本机实测有），设备侧无需任何操作。
+
+## [0.10.3] - 2026-10-18
+
+**主题：实时操作台只显示“当前这场实验”。**
+
+evidenceRoot 是跨实验复用的，之前看板会把上一个工程残留的 live-*.txt 也列出来
+（切到新工程后，选择器里冒出 HX / H3C 这种上一场的设备）。现在 
+eadLive 加了时间窗口：
+
+- 默认只保留**最近 5 分钟**内有更新的 live 文件（LIVE_WINDOW_MS）；
+- host 路由 GET /h3clab/api/live 支持 ?age=<秒> 放宽/收紧窗口（排障时想看旧记录就传大一点）；
+- 同一设备多份 live 文件仍然只留最新一条（去重键 名字#端口）。
+
+自测：panel-host 的 /live 用例新增「把 mtime 改成 1 小时前的 live-OLD.txt 默认不出现、
+?age=7200 时出现」两条断言（后者同时证明“不是没读到文件”），合计 **123 条全过**。
+
+## [0.10.2] - 2026-10-17
+
+**主题：看板加「实时操作台」—— 正在操作哪台设备、正在执行哪条命令、回显滚给你看。**
+
+0.10.1 的看板只有"结论"，看不到"现在正在干什么"。这一版补上实时视图：
+
+- **`server.py` 新增旁路日志**：`hcl_apply_plan` 与 `hcl_run_command` 在真正操作设备时，
+  把 `$ <命令>` **先写后执行**到 `<evidenceRoot>/<时间戳>/live-<设备>.txt`，每行立刻 flush。
+  → 命令还在设备上跑的时候，文件里已经是这条命令了。写失败静默跳过（看板不能拖累下发）。
+- **host 新增 `GET /h3clab/api/live`**（`readLive`）：只扫 `live-` 前缀文件（最终证据文件是
+  调用结束才写的，正在下发时读不到），每个文件只读尾部 32KB，目录扫描缓存 400ms；
+  解析出「设备 / 端口 / 模式 / 第几条共几条 / 当前命令 / 是否在跑 / 最近回显 / 多久前更新」。
+- **客户端新增实时操作台**（页面顶部）：状态徽标（正在下发 / 已完成 / 最近一次 / 空闲）、
+  **刷新档位可切 100ms / 300ms / 1s / 2s**（默认 100ms）、暂停、进度条、
+  当前命令（等宽高亮，`▶` 表示正在执行）、最近回显（终端块，自动滚到底）。
+- **并发下发时给选择器**：按最近更新排序，`跟随最新` + 每台一个 chip（设备名 / 端口 /
+  第几条），点哪台看哪台；页面上限 12 台。
+- 刷新开销：100ms 一次 = 每秒 10 次 `GET /live`，每次读的几个小文件（尾部 32KB 封顶），
+  本地回环下 CPU 与带宽都可以忽略；嫌吵可切 300ms/1s 或暂停。
+- 自测：panel-host 加 2 条（`/live` 解析"正在跑/已完成"、目录不存在降级为空）、
+  panel-client 加 1 条（实时操作台渲染 + 点 chip 切换到另一台设备），合计 **123 条全过**。
+- `scripts/server.py` 已同步回上游 `dsh-h3c-lab/mcp-server/server.py`（`sync-all.mjs` 校验一致）。
+
+## [0.10.1] - 2026-10-17
+
+**主题：把侧边栏的「H3CLab 实时操作」从操作流水改成可视化实验看板。**
+
+原来的中央面板是左右两栏纯文本：左「操作流水（每次工具调用）」、右「最新设备回显」。
+做完一轮 22 台设备的实验后，这种"流水账"看不出实验做到哪一步、结论是什么。改成看板：
+
+- **顶部指标带**：设备数 / 配置命令数 / 需求数 / 断言数 / 平台限制数 + 阶段完成度进度条
+- **建设阶段时间线**：9 个阶段，每个阶段写清「目标 → 做了什么 → 关键证据」，带状态色
+  （绿=已完成、橙=配置完成但受平台限制）与设备标签
+- **16 条需求矩阵**：一条一格，✓ / ! 一眼看清哪条全验证、哪条受限
+- **网络分层图**：外网层 → 出口层 → 核心层 → 接入/分部层 → 终端/服务层，标注每层做了什么
+- **平台限制清单**：把"验不了的"写明白（PC 无 CLI、CAPWAP 不注册、入向 nat server、
+  MAD 会话、PPPoE 串口降级）
+- **原始流水保留但默认收起**：底部实时条显示「工具调用 N 条 · 证据文件」，点
+  「展开原始流水」才回到原来的两栏流水/回显视图，实时性与细节都没丢
+
+数据是 `lib/client.js` 里的 `LAB` 常量（改实验只改这一处），页面本身仍然不碰设备、
+只跟 `/h3clab/api/activity` 说话。自测 `test/panel-client.test.mjs` 同步改成：
+先断言看板内容、再点「展开原始流水」断言流水仍然能渲染出工具名/回显/报错行。
+
+## [0.10.0] - 2026-10-17
+
+**主题：把 `dsh-hclbridge` 整体并进来 —— 一个包 = 24 个工具，不用再装第二个插件。**
+
+上一版是 13 个 `h3c_*` 工具（MCP 桥）+ 一个独立安装的 `dsh-hclbridge`（11 个
+`hcl_bridge_*` 工具）。两个包共享同一个 python、同一份 `netFile`、同一套证据目录，
+却要装两次、配两遍、各自解析一次 python。这一版把 HCL 控制面收进本包：
+
+```
+dsh-h3clab 0.10.0
+├── 13 × h3c_*        设备侧：配置 / 校验 / 记忆 / 报告（MCP stdio → scripts/server.py）
+├── 11 × hcl_bridge_* HCL 控制面：端口推算 / 设备与 VM 状态 / RPC 探测 / .net 体检
+│                      （一次性 python → py/bridge_api.py，默认 dry-run）
+└── H3CLab 面板       浏览器设置面板（不变）
+```
+
+### 新增：11 个 HCL 控制面工具（原 `dsh-hclbridge`）
+
+| 工具 | 类型 | 干什么 |
+|---|---|---|
+| `hcl_bridge_status` | read | 安装根、活着的 RPC 端口、模块→进程、工程绑定、设备与 VM 总览 |
+| `hcl_bridge_devices` | read | device_id → 名称 → 控制台端口 → 是否连得上（读回提示符）→ VM 状态 |
+| `hcl_bridge_ports` | read | 离线算端口（只读 .net，不连设备） |
+| `hcl_bridge_lint` | read | `.net` 体检：id 重复/缺失、裸名冲突、链路不对称、MAC 重复…… |
+| `hcl_bridge_bindings` | read | 工程 → topo 槽位（避免"连到别的工程的设备上"） |
+| `hcl_bridge_observed` | read | HCL 自己派发过的命令清单（模块→命令→次数） |
+| `hcl_bridge_arity` | read | **安全**探参数个数：不带参数发命令，服务端在参数校验处拒绝，命令不会执行 |
+| `hcl_bridge_probe` | read | 发一条 RPC 命令并读回服务端判定（默认不带参数） |
+| `hcl_bridge_console` | execute | 在控制台端口跑一条 CLI 命令 |
+| `hcl_bridge_device_start` | execute | 启动一台设备；**不带 `allow_write` 只出计划** |
+| `hcl_bridge_device_stop` | execute | 停止一台设备；同上 |
+
+- 新增目录：`lib/hclbridge/`（runner + 工具定义 + 注册器）、`py/`（`bridge_api.py`、
+  `cli.py`、`hclbridge/` 包）、`test/hclbridge_selftest.py`、`test/hclbridge-smoke.mjs`、
+  `references/hclbridge-findings.md`（HCL 逆向的逐条证据）。
+- **单包安装**：删掉 profile 里的 `dsh-hclbridge` 即可；两个包同时装会出现同名工具。
+- python 与拓扑**共享**：`pythonCommand`、`netFile` 两个键同时供两层使用，不需要各配一份。
+- bridge 半边**坏掉不拖累主功能**：`bridge_api.py` 缺失 / 工具定义抛错 / python 找不到时，
+  只跳过 11 个 `hcl_bridge_*` 工具并打 error 日志，13 个 `h3c_*` 工具与面板照常可用。
+- 新增配置：`hclBridgeEnabled`（默认 `true`）、`hclHome`（默认空 = 运行时解析）、
+  `bridgeApiPath`（默认包内 `py/bridge_api.py`）、`bridgeTimeoutMs`（默认 60000）。
+  旧 `dsh-hclbridge` 的 `apiPath` / `timeoutMs` 分别对应 `bridgeApiPath` / `bridgeTimeoutMs`。
+
+### 修复：并入时顺手修掉的 5 个真问题
+
+1. **真实 DSH 下 11 个工具定义会直接抛错**：DSH 0.2.x 的 `defineTool` 要求
+   `output.schema` + `output.render`，而原 `dsh-hclbridge` 只在 stub `defineTool`
+   的冒烟测试里验证过（stub 直通，掩盖了这一点）。现在按真约定补齐。
+2. **失败被伪装成成功**：`bridge_api.py` 返回 `ok:false` 时，原实现把它拼成一段
+   成功文本返回，模型会以为调用成功。现在一律抛可读错误（带 stderr）。
+3. **中文输出可能被截坏**：原 runner 逐块 `out += chunk` 再 JSON.parse，跨 chunk 的
+   多字节字符会坏。现在先收 Buffer、结束后按 UTF-8 一次性解码。
+4. **超时/取消/启动失败分不清**：原来统一报"没有返回 JSON"；现在分别报
+   "执行超时"/"调用已被取消"/"无法启动 python"，并支持宿主传 `AbortSignal` 真杀子进程。
+5. **子进程编码**：`bridge_api.py` 的 stdout 强制 `PYTHONIOENCODING=utf-8` /
+   `PYTHONUTF8=1`，避免 Windows 控制台代码页把中文路径/名字打成乱码。
+6. **面板 API 的 CSRF 防线**（审查发现 P0，独立于本次合并）：DSH 的 webServer 并**不**
+   替插件路由做鉴权，此前 `/h3clab/api` 无凭据可读、`Content-Type: text/plain` 的 POST
+   也能执行工具 —— 任意网页都能两步走（写计划 → 真下发）。现在要求：`Origin` 必须与
+   `Host` 一致（或缺失）、`Sec-Fetch-Site` 不得为 `cross-site`、POST 必须带
+   `Content-Type: application/json`；面板自身的 fetch 本来就带这些头，行为不变。
+7. **HCL 控制面的安全门槛**（审查 P1）：`hcl_bridge_probe` 带 `args`、`hcl_bridge_arity`
+   的 `include_mutating`、`hcl_bridge_console` 的疑似改状态命令，现在都必须显式
+   `allow_write=true`；`console` 只接受 30001-33999 的 HCL 控制台端口。
+   另外 `device_start/stop` 在服务端判定未执行（`acted:false`）时报错，不再把 228 当成功。
+
+### 后续 6 项（同一轮的 P1/P0 修复）
+
+8. **MCP 排队超时不再误杀共享 python**（审查 P1）：`lib/mcp-client.js` 改为**单飞派发 +
+   两段超时**。同一时刻只有一条请求真的写进 python（server.py 本身单线程串行）；
+   排队请求的超时从入队起算，超时/取消**只失败自己、绝不 kill 子进程**（旧版会把另一条
+   正在真下发的 `h3c_apply_plan` 一起打断，设备半配置）。已派发请求超时仍 kill 并让队列失败。
+   代价：多工具并发时后来者可能更早报「排队超时」——与服务器单线程的真实行为一致。
+9. **HCL 工程探测不再阻塞事件循环**（审查 P1）：`lib/hcl-discover.js` 的
+   `execFileSync` → 异步 `execFile`；`probeHclProjects` / `discover` / `select` /
+   `selectByNetFile` / `planDevicePorts` 全部 async。**显式传 `ports` 时完全跳过探测**
+   （不再白跑 powershell+netstat 8s）。`lib/index.js` 只造一个 discovery 实例供两层共享。
+10. **控制台命令单行化（CRLF 注入）**（审查 P1）：真源 `mcp-server/server.py` 新增
+    `_check_single_line()`，`h3c_run` / `apply_plan` 逐条命令 / `h3c_verify` 清单命令
+    含 `\r`/`\n`/C0 控制字符一律拒绝（`display version\r\nreboot` 不再能注入 reboot）。
+    回归测试 14 条；上游 `test_labtools.py` 125 → 139 项全过，`test_session.py` 181 项无回归。
+11. **端口证据链统一**（审查 P1）：新增 `lib/hclbridge/ports.js`，
+    `hcl_bridge_ports` 不再调 python，改为 JS 解析 `.net` + `hcl-discover` 的 netstat 实测
+    （netstat 实测 > 30000+id 推算），并返回 `source/confidence/project/warnings`；
+    `hcl_bridge_devices` 接收同一个 base，python 侧行里新增 `port_source`
+    （`live`/`base`/`vm`/`none`）。python 侧只保留 `lint` 与 `devices`（控制台连测）。
+12. **常驻 `hclbridged`**（架构项，审查 P0-3）：新增 `py/hclbridged.py` +
+    `py/hclbridge/daemon.py` + `lib/hclbridge/daemon.js`。守护进程启动时按
+    `--allow-bind` 用 `create_topology` 绑定工程，之后在 127.0.0.1 上按行 JSON 收
+    `ping/send/status/close`；`send` 只走 `VERIFIED` 表且写命令必须 `allow_write`。
+    `hcl_bridge_device_start/stop` 真下发（`allow_write=true` + **`allow_bind=true`** 二次同意）
+    改走 daemon，不再回 228；空闲 `bridgeDaemonIdleMs` 后自动退出，插件卸载时关闭。
+    ★ 真实绑定路径尚未在真机验证（绑定会 `tryCleanLeftVMs`，有清理遗留 VM 的风险）。
+13. **面板白名单收窄**（审查 P0/P1）：面板只开放 5 个工具
+    （`h3c_devices` / `h3c_topology` / `h3c_link_watch` / `h3c_memory_search` /
+    `h3c_apply_plan`），`h3c_report`（`out`）/ `h3c_lab_state`（`path`）/
+    `h3c_memory_write`（`file`）这类任意路径写工具不再可从面板调用。
+14. `bridge_api.py` 的 `selftest` 子命令路径改为 `test/hclbridge_selftest.py`；
+    新增配置 `bridgeDaemonIdleMs`（默认 600000）。
+
+### 自测
+
+- `node selftest.mjs`：120 项全过（新增：24 工具注册、降级、真 defineTool 字段、
+  HCL 控制面配置、面板 CSRF 三项、面板白名单、端口证据链两种来源、daemon 参数、
+  显式 ports 跳过探测）。
+- `node test/hclbridge-integration.test.mjs`：31 项全过（真 `defineTool` + 假 run）。
+- `node test/hclbridge-daemon.test.mjs`：12 项全过（注入假 spawn/connect）。
+- `node test/mcp-client-queue.test.mjs`：6 项全过（真 spawn mock；反证旧版 4/5 FAIL）。
+- `node test/hclbridge-smoke.mjs`：14 项全过（真加载 + 真跑只读工具）。
+- `python test/hclbridge_selftest.py`：56 项全过。
+- `python test/hclbridged_selftest.py`：87 项全过（bind 解析 / 协议 / TCP / idle）。
+- 上游 `python test_labtools.py`：139 项全过（含 14 条 CRLF 注入回归）。
+
+### 迁移
+
+```diff
+- dsh plugin --profile web add D:\DSH\NET\h3clab-bridge
++ dsh plugin --profile web add D:\DSH\NET\dsh-h3clab
+```
+
+profile 的 `dsh.profile.bundles` 里删掉 `dsh-hclbridge`、`dependencies` 里删掉
+`"dsh-hclbridge": "link:..."`，然后**重启 DSH**。配置若原来写在 `dsh-hclbridge`
+名下，把需要的键（`hclHome` 等）移到 `dsh-h3clab` 的 config 里。
+
 ## [0.9.0] - 2026-10-15
 
 **主题：把 20 设备实验的教训**全部**固化回插件 —— 从"事后写文档"变成"下发前就能拦住"。**

@@ -1,12 +1,15 @@
 /**
  * dsh-h3clab —— 配置解析。
  *
- * 配置分两层：
+ * 配置分三层：
  *
  * 1. **桥接层**（本插件自己用）：`pythonCommand` / `serverPath` / `toolCallTimeoutMs`
  *    / `serverName` —— 决定怎么把 MCP 服务器拉起来。
  * 2. **实验层**（转交给 `scripts/server.py`）：`host` / `ports` / `devices` / `netFile`
  *    / `evidenceRoot` / `referencesDir` —— 决定连哪台设备、拓扑在哪、证据写哪里。
+ * 3. **HCL 控制面层**（0.10.0 起，原 dsh-hclbridge）：`hclBridgeEnabled` / `hclHome`
+ *    / `bridgeApiPath` / `bridgeTimeoutMs` —— 决定 11 个 `hcl_bridge_*` 工具怎么跑。
+ *    它与第 1/2 层**共享** `pythonCommand` 与 `netFile`：一个 python，一个默认拓扑。
  *
  * 实验层不在命令行上传参，而是由 `buildServerConfig()` 生成一个 JSON，
  * 经环境变量 `H3C_MCP_CONFIG` 交给 python（server.py 的 `load_config()` 读它）。
@@ -20,12 +23,15 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
+import { DEFAULT_BRIDGE_TIMEOUT_MS } from './hclbridge/run.js'
 import { DEFAULT_LOCK_WAIT_MS } from './port-lock.js'
 
 /** 本包根目录（lib/ 的上一级）。 */
 export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 /** 随包发布的 MCP 服务器副本；serverPath 留空时用它。 */
 export const DEFAULT_SERVER_PATH = resolve(PACKAGE_ROOT, 'scripts', 'server.py')
+/** 包内自带的 HCL 控制面入口（原 dsh-hclbridge 的 bridge_api.py）。 */
+export const DEFAULT_BRIDGE_API_PATH = resolve(PACKAGE_ROOT, 'py', 'bridge_api.py')
 /** 默认 python 命令。 */
 export const DEFAULT_PYTHON_COMMAND = 'python'
 /** 默认单次 MCP 工具调用超时（毫秒）。 */
@@ -107,7 +113,20 @@ export const Config = Schema.object({
   // 等锁超时（毫秒）：超时给出可读错误，而不是无限期挂住一个 agent。
   portLockWaitMs: Schema.number().step(1).min(0).max(3_600_000).default(120_000),
   // 额外注入给 python 子进程的环境变量（例如 H3C_MCP_DEBUG_DUMP）。
-  env: Schema.dict(Schema.string()).default({})
+  env: Schema.dict(Schema.string()).default({}),
+
+  // ---- HCL 控制面层（0.10.0 起，原 dsh-hclbridge）----
+  // 关掉它就只注册 13 个 h3c_* 工具（最小安装/隔离排查用）；默认开。
+  hclBridgeEnabled: Schema.boolean().default(true),
+  // HCL 安装根。留空 => python 侧运行时解析（HCL_HOME -> 运行中进程的镜像路径 -> 候选目录）。
+  // ★ 刻意不写默认值：这台机器是 D:\HCL，换一台就不一定了，写死会在别的机器上静默走错。
+  hclHome: Schema.string().default(''),
+  // bridge_api.py 路径；留空 => 包内 py/bridge_api.py。相对路径按【包根目录】解析。
+  bridgeApiPath: Schema.string().default(''),
+  // 单次 hcl_bridge_* 调用超时（毫秒）；超时会结束 python 子进程。
+  bridgeTimeoutMs: Schema.number().step(1).min(1_000).max(1_800_000).default(DEFAULT_BRIDGE_TIMEOUT_MS),
+  // 常驻 hclbridged 的空闲退出时间（毫秒）。写设备（start/stop）需要它保持绑定会话。
+  bridgeDaemonIdleMs: Schema.number().step(1).min(10_000).max(24 * 3_600_000).default(600_000)
 })
 
 /** 把端口列表规整成去重、升序、合法的整数数组。 */
@@ -174,7 +193,10 @@ function resolvePath(raw, fallback) {
  *   pythonCommand: string, serverPath: string, toolCallTimeoutMs: number,
  *   serverName: string, host: string, ports: number[], devices: Record<string, number>,
  *   netFile: string, evidenceRoot: string, referencesDir: string,
- *   serverConfigPath: string, env: Record<string, string>, packageRoot: string
+ *   serverConfigPath: string, stateDir: string, portLockEnabled: boolean,
+ *   portLockWaitMs: number, env: Record<string, string>,
+ *   hclBridgeEnabled: boolean, hclHome: string, bridgeApiPath: string,
+ *   bridgeTimeoutMs: number, bridgeDaemonIdleMs: number, packageRoot: string
  * }}
  */
 export function resolveConfig(config = {}) {
@@ -207,6 +229,19 @@ export function resolveConfig(config = {}) {
     ? Math.floor(lockWait)
     : DEFAULT_LOCK_WAIT_MS
 
+  // ---- HCL 控制面层（原 dsh-hclbridge）----
+  const hclBridgeEnabled = raw.hclBridgeEnabled !== false
+  const hclHome = typeof raw.hclHome === 'string' ? raw.hclHome.trim() : ''
+  const bridgeApiPath = resolvePath(raw.bridgeApiPath, DEFAULT_BRIDGE_API_PATH)
+  const bridgeTimeoutRaw = Number(raw.bridgeTimeoutMs)
+  const bridgeTimeoutMs = Number.isFinite(bridgeTimeoutRaw) && bridgeTimeoutRaw > 0
+    ? Math.floor(bridgeTimeoutRaw)
+    : DEFAULT_BRIDGE_TIMEOUT_MS
+  const daemonIdleRaw = Number(raw.bridgeDaemonIdleMs)
+  const bridgeDaemonIdleMs = Number.isFinite(daemonIdleRaw) && daemonIdleRaw > 0
+    ? Math.floor(daemonIdleRaw)
+    : 600_000
+
   return {
     pythonCommand,
     serverPath,
@@ -223,6 +258,11 @@ export function resolveConfig(config = {}) {
     portLockEnabled,
     portLockWaitMs,
     env,
+    hclBridgeEnabled,
+    hclHome,
+    bridgeApiPath,
+    bridgeTimeoutMs,
+    bridgeDaemonIdleMs,
     packageRoot: PACKAGE_ROOT
   }
 }

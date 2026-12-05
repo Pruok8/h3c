@@ -19,10 +19,16 @@
  *   - **只依赖 node 内置模块**，不引入第三方依赖；
  *   - 非 Windows 或探测失败时**绝不抛异常**，一律返回 `{ ok: false, reason }`，
  *     调用方（lib/tools.js）据此回退到原有配置逻辑；
- *   - 结果带 TTL 缓存，并在日志里留痕（`discover()` 每次刷新都记一行）。
+ *   - 结果带 TTL 缓存，并在日志里留痕（`discover()` 每次刷新都记一行）；
+ *   - **外部命令一律异步执行**（`execFile` + Promise）。旧版是同步执行
+ *     powershell + netstat（各 8s 超时），探测期间整个 Node 事件循环被卡住，
+ *     同一宿主里的其它会话/面板一起卡死。因此本模块的探测入口都是 async 的，
+ *     调用方必须 `await`（`discover()` / `select()` / `selectByNetFile()` /
+ *     `planDevicePorts()` / `probeHclProjects()`）。
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 
 /** 承载 HCL 工程窗口的进程名。 */
 export const HCL_PROCESS_NAME = 'SimwareClient'
@@ -38,6 +44,8 @@ export const DEFAULT_PROBE_TIMEOUT_MS = 8_000
 export const MIN_CONSOLE_PORT = 2000
 /** 外部命令输出的最大缓冲（netstat 全表在 Windows 上可到几百 KB）。 */
 const MAX_COMMAND_BUFFER = 16 * 1024 * 1024
+/** `execFile` 的 Promise 形态（异步执行外部命令，不阻塞事件循环）。 */
+const execFileAsync = promisify(execFile)
 
 /** 把任意抛出物转成一行可读文本（探测层绝不把异常抛给调用方）。 */
 function describeError(error) {
@@ -202,16 +210,61 @@ export function pickConsolePorts(rawPorts, options = {}) {
   return { ports: best.run, base: best.run[0] - 1, reason }
 }
 
-/** 默认外部命令执行器（可注入以便测试）。 */
-export function defaultCommandRunner(command, args, options = {}) {
-  const text = execFileSync(command, args, {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
-    maxBuffer: MAX_COMMAND_BUFFER,
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  return typeof text === 'string' ? text : String(text ?? '')
+/**
+ * 把 `execFile` 的回调错误整理成一个**可读**的 Error（保留 code/killed/signal/stderr）。
+ *
+ * `execFile` 的 message 形如 `Command failed: <命令行>\n<stderr>`；被 timeout 杀掉时
+ * `killed === true` 且 stderr 通常为空，这里补一句“超过 Nms 未结束”，
+ * 免得调用方只看到一句没头没脑的 `Command failed`。
+ * @param {unknown} error `execFile` 回调的第一个参数。
+ * @param {string} stderr 标准错误。
+ * @param {number} timeoutMs 本次命令的超时预算（毫秒）。
+ * @returns {Error} 可读错误。
+ */
+function commandFailure(error, stderr, timeoutMs) {
+  const stderrText = typeof stderr === 'string' ? stderr.trim() : ''
+  let message = describeError(error).trim()
+  if (stderrText !== '' && !message.includes(stderrText))
+    message = `${message}：${stderrText}`
+  if (error !== null && typeof error === 'object' && error.killed === true)
+    message = `${message}（超过 ${timeoutMs}ms 未结束，已终止）`
+  const failure = new Error(message === '' ? '外部命令执行失败' : message)
+  if (error !== null && typeof error === 'object') {
+    failure.code = error.code ?? null
+    failure.killed = error.killed === true
+    failure.signal = error.signal ?? null
+  }
+  failure.stderr = stderrText
+  return failure
+}
+
+/**
+ * 默认外部命令执行器（可注入以便测试）。
+ *
+ * **异步**：`execFile` + Promise，绝不阻塞事件循环。选项与旧版同步执行对齐
+ * （utf8 / windowsHide / timeout / maxBuffer / stdio ignore+pipe+pipe）；失败时
+ * reject 一个可读 Error（语义与旧版同步抛出的一致：非零退出、杀进程超时、
+ * 可执行文件不存在都会 reject）。
+ * @param {string} command 可执行文件。
+ * @param {string[]} args 参数。
+ * @param {{timeoutMs?: number}} [options]
+ * @returns {Promise<string>} 标准输出（utf8）。
+ */
+export async function defaultCommandRunner(command, args, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? Number(options.timeoutMs) : DEFAULT_PROBE_TIMEOUT_MS
+  try {
+    const { stdout } = await execFileAsync(command, args, {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer: MAX_COMMAND_BUFFER,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    return typeof stdout === 'string' ? stdout : String(stdout ?? '')
+  }
+  catch (error) {
+    throw commandFailure(error, error?.stderr, timeoutMs)
+  }
 }
 
 /** 列出工程窗口的 PowerShell 脚本（输出 `pid|标题`，一行一个）。 */
@@ -226,14 +279,15 @@ const LIST_WINDOWS_SCRIPT = [
 /**
  * 真正去 Windows 上探测一次（不缓存）。
  *
+ * **异步**：两次外部命令（powershell / netstat）都 `await`，不阻塞事件循环。
  * 任何一步失败都返回 `{ ok: false, reason }`，绝不抛异常。
  * @param {object} [options]
- * @param {(command: string, args: string[], options?: object) => string} [options.runner] 命令执行器。
+ * @param {(command: string, args: string[], options?: object) => string|Promise<string>} [options.runner] 命令执行器（同步/异步皆可）。
  * @param {number} [options.timeoutMs] 单条命令超时。
  * @param {string} [options.powershell] powershell 可执行文件名（默认 `powershell.exe`）。
- * @returns {{ok: boolean, reason: string, projects: Array<object>, probes: object}}
+ * @returns {Promise<{ok: boolean, reason: string, projects: Array<object>, probes: object}>}
  */
-export function probeHclProjects(options = {}) {
+export async function probeHclProjects(options = {}) {
   const runner = typeof options.runner === 'function' ? options.runner : defaultCommandRunner
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Number(options.timeoutMs) : DEFAULT_PROBE_TIMEOUT_MS
   const shell = typeof options.powershell === 'string' && options.powershell !== '' ? options.powershell : 'powershell.exe'
@@ -241,7 +295,7 @@ export function probeHclProjects(options = {}) {
 
   let windowText = ''
   try {
-    windowText = runner(shell, ['-NoProfile', '-NonInteractive', '-Command', LIST_WINDOWS_SCRIPT], { timeoutMs })
+    windowText = await runner(shell, ['-NoProfile', '-NonInteractive', '-Command', LIST_WINDOWS_SCRIPT], { timeoutMs })
     probes.windows = true
   }
   catch (error) {
@@ -269,7 +323,7 @@ export function probeHclProjects(options = {}) {
 
   let netstatText = ''
   try {
-    netstatText = runner('netstat', ['-ano', '-p', 'TCP'], { timeoutMs })
+    netstatText = await runner('netstat', ['-ano', '-p', 'TCP'], { timeoutMs })
     probes.netstat = true
   }
   catch (error) {
@@ -410,14 +464,17 @@ export function resolveProjectQuery(projects, query) {
 /**
  * 造一个带 TTL 缓存、带日志的工程发现器。
  *
- * `discover()` 永不抛异常：不是 Windows、命令不存在、HCL 没开、输出格式变了……
- * 一律 `{ ok: false, reason }`，调用方回退到配置逻辑。
+ * 探测是**异步**的（外部命令用 `execFile`，不阻塞事件循环），所以
+ * `discover()` / `select()` / `selectByNetFile()` **全部返回 Promise，必须 await**。
+ *
+ * `discover()` 永不 reject：不是 Windows、命令不存在、HCL 没开、输出格式变了……
+ * 一律 resolve 成 `{ ok: false, reason }`，调用方回退到配置逻辑。
  * @param {object} [options]
  * @param {string} [options.platform] 平台（默认 `process.platform`）。
  * @param {number} [options.ttlMs] 缓存时长。
  * @param {number} [options.timeoutMs] 单条外部命令超时。
  * @param {(level: string, message: string) => void} [options.log] 日志出口。
- * @param {(options: object) => object} [options.probe] 探测实现（测试注入点）。
+ * @param {(options: object) => object|Promise<object>} [options.probe] 探测实现（测试注入点；同步/异步皆可）。
  * @param {() => number} [options.now] 时钟（测试注入点）。
  */
 export function createHclDiscovery(options = {}) {
@@ -442,7 +499,7 @@ export function createHclDiscovery(options = {}) {
   }
 
   /** 跑一次探测（或命中缓存），结果里额外带 at / cached / enabled。 */
-  const discover = (runOptions = {}) => {
+  const discover = async (runOptions = {}) => {
     if (!enabled) {
       return {
         ok: false,
@@ -462,7 +519,8 @@ export function createHclDiscovery(options = {}) {
     const started = now()
     let result
     try {
-      result = probe({ timeoutMs, platform })
+      // probe 可能是同步实现（测试注入）也可能是默认的异步 probeHclProjects()，await 都兼容。
+      result = await probe({ timeoutMs, platform })
     }
     catch (error) {
       result = { ok: false, reason: `HCL 工程探测异常：${describeError(error)}`, projects: [], probes: {} }
@@ -492,22 +550,27 @@ export function createHclDiscovery(options = {}) {
   /**
    * 按工程名解析端口。**首次未命中会强制刷新一次**（工程可能是刚打开的）。
    * @param {string} query 工程名（可带 `#N`）。
+   * @returns {Promise<object>} resolveProjectQuery() 的结果 + `discovery` 快照。
    */
-  const select = (query) => {
-    const first = resolveProjectQuery(discover().projects, query)
+  const select = async (query) => {
+    const first = resolveProjectQuery((await discover()).projects, query)
     if (first.ok)
-      return { ...first, discovery: discover() }
-    const refreshed = discover({ force: true })
+      return { ...first, discovery: await discover() }
+    const refreshed = await discover({ force: true })
     const second = resolveProjectQuery(refreshed.projects, query)
     return { ...second, discovery: refreshed }
   }
 
-  /** 按 netFile 自动匹配工程（无显式端口时用）。 */
-  const selectByNetFile = (netFile) => {
-    const first = matchProjectByPath(discover().projects, netFile)
+  /**
+   * 按 netFile 自动匹配工程（无显式端口时用）。
+   * @param {string} netFile 拓扑文件路径。
+   * @returns {Promise<object>} matchProjectByPath() 的结果 + `discovery` 快照。
+   */
+  const selectByNetFile = async (netFile) => {
+    const first = matchProjectByPath((await discover()).projects, netFile)
     if (first.project !== null)
-      return { ...first, discovery: discover() }
-    const refreshed = discover({ force: true })
+      return { ...first, discovery: await discover() }
+    const refreshed = await discover({ force: true })
     const second = matchProjectByPath(refreshed.projects, netFile)
     return { ...second, discovery: refreshed }
   }
@@ -629,29 +692,59 @@ export function parseNetTopology(text, base = 30000) {
 }
 
 /**
+ * 从注入的 discovery 里取工程列表（**异步**）。
+ *
+ * 探测已异步化（不再用同步外部命令阻塞事件循环），所以这里必须 `await`。
+ * `await` 天然兼容两种注入：返回 Promise 的新版 discovery，以及直接返回对象
+ * 的同步测试替身。但如果它**什么都没返回**（典型是把异步 `discover()` 当同步用），
+ * 必须抛可读错误，而不是静默当成“没发现工程”。
+ * @param {object|null|undefined} discovery createHclDiscovery() 实例（或测试替身）。
+ * @returns {Promise<Array<object>>} 已发现的工程；不可用/失败时是空数组。
+ */
+async function projectsFromDiscovery(discovery) {
+  if (discovery === null || discovery === undefined)
+    return []
+  if (typeof discovery.discover !== 'function')
+    throw new Error('planDevicePorts：options.discovery 缺少 discover()（应传 createHclDiscovery() 的实例）')
+  const snapshot = await discovery.discover()
+  if (snapshot === null || typeof snapshot !== 'object') {
+    throw new Error('planDevicePorts：discovery.discover() 没有返回结果。'
+      + 'HCL 工程探测已改成异步（不再用同步外部命令阻塞事件循环），'
+      + '请 await discovery.discover()，或传入新版 createHclDiscovery() 实例（旧式同步 discovery 对象不兼容）')
+  }
+  if (snapshot.ok !== true || !Array.isArray(snapshot.projects))
+    return []
+  return snapshot.projects
+}
+
+/**
  * 决定 `h3c_devices` 该探哪些端口（多来源候选 + 置信度排序 + 连错工程预警）。
  *
  * 优先级：**显式 ports > netstat 实测 > 拓扑 device_id 推算 > 兜底**。
+ *
+ * **异步**：内部 `await discovery.discover()`。并且——**显式 ports 非空时完全不探测**
+ * （探测要起 powershell + netstat；此时结果不会参与候选，纯属浪费，旧版还会同步阻塞）。
  * @param {object} options
  * @param {number[]} [options.explicitPorts] 用户显式传入的 ports。
- * @param {object} [options.discovery] createHclDiscovery() 的实例。
+ * @param {object} [options.discovery] createHclDiscovery() 的实例（其 discover() 是 async）。
  * @param {string} [options.netFile] 拓扑文件路径。
  * @param {{devices: Array<object>, base: number}|null} [options.topology] 已解析的拓扑。
- * @returns {{
+ * @returns {Promise<{
  *   source: string, ports: number[], chosen: object|null, candidates: Array<object>,
  *   expected: Record<string, string>|null, base: number|null, project: object|null,
  *   suspectedWrongProject: boolean, projects: Array<object>, note: string
- * }}
+ * }>}
  */
-export function planDevicePorts(options = {}) {
+export async function planDevicePorts(options = {}) {
   const explicitPorts = (Array.isArray(options.explicitPorts) ? options.explicitPorts : [])
     .map(item => Number(item))
     .filter(item => Number.isInteger(item) && item >= 1 && item <= 65535)
   const discovery = options.discovery ?? null
   const netFile = typeof options.netFile === 'string' ? options.netFile : ''
   const topology = options.topology ?? null
-  const snapshot = discovery === null ? { ok: false, projects: [] } : discovery.discover()
-  const projects = snapshot.ok ? snapshot.projects : []
+  // ★ 显式 ports 时**跳过探测**：显式来源优先级最高，探测结果根本不会进候选；
+  //   而一次探测要起 powershell + netstat（各 8s 超时），旧版无条件照跑，纯浪费。
+  const projects = explicitPorts.length > 0 ? [] : await projectsFromDiscovery(discovery)
   const candidates = []
 
   if (explicitPorts.length > 0) {

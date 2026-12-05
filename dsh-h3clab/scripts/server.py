@@ -131,6 +131,37 @@ def _activity(kind: str, **fields) -> None:
         pass
 
 
+#: 看板事件（面板据此**自动**生成"建设阶段 / 指标"，不再依赖手写常量）。
+#: 与 activity.jsonl 的区别：activity 记"工具调用"，这里记"业务结果"（每台设备几条命令、
+#: 几个报错、有没有 save、验收几过几挂），面板直接能画。
+_BOARD_MAX_BYTES = 2 * 1024 * 1024
+_BOARD_KEEP_LINES = 800
+
+
+def _board_events_path() -> Path:
+    try:
+        root = Path(CONFIG["state_dir"])
+    except Exception:
+        root = Path.home() / ".dsh" / "h3clab"
+    return root / "board-events.jsonl"
+
+
+def _board_event(kind: str, **fields) -> None:
+    """追加一条看板事件。**绝不因为写日志失败而影响主流程。**"""
+    try:
+        path = _board_events_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.stat().st_size > _BOARD_MAX_BYTES:
+            keep = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            path.write_text("\n".join(keep[-_BOARD_KEEP_LINES:]) + "\n", encoding="utf-8")
+        rec = {"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "kind": kind}
+        rec.update(fields)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def _activity_args(name: str, arguments: dict) -> str:
     """把工具参数压成一行可读摘要（别把整个计划塞进流水）。"""
     try:
@@ -521,6 +552,39 @@ def _one_line(text: str, limit: int = 70) -> str:
     return "(空输出)"
 
 
+#: 单行命令里不允许出现的字符：C0 控制字符 + DEL。
+#: ★ 安全边界（2026-10-17 实修）：``Console.command()`` 把整串原样写进控制台，
+#:   命令里只要带 ``\r``/``\n`` 就等于**追加了第二条命令**。旧实现的白名单只看
+#:   首个 token，于是 ``display version\r\nreboot\r\nY`` 既能通过"只读"白名单，
+#:   又能把 ``reboot`` 和确认 ``Y`` 一起送进设备（dsh-h3clab 审查 P1-4）。
+#:   这里在任何写控制台之前直接**拒绝**，而不是替换成空格 —— 替换只会让原字符串
+#:   变成另一条命令，属于"看似修好、实际更隐蔽"的改法。
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _check_single_line(command: str) -> str | None:
+    """校验一条要写进控制台的命令是否确实是"单行、无控制字符"。
+
+    返回 ``None`` 表示合法；否则返回可直接给调用方看的拒绝原因。
+    覆盖所有**用户可控**的写控制台入口：``hcl_run_command``、``hcl_verify``
+    的清单命令、``hcl_apply_plan`` 的逐条命令与验证命令。
+
+    ★ 不做"清洗"：把 CR 换成空格会改变命令语义（`display a b`），所以只能拒绝。
+    """
+    text = _text(command)
+    if "\r" in text or "\n" in text:
+        return ("拒绝执行：命令里包含换行/回车（CR/LF），一次调用只允许**单条**命令。\n"
+                "  换行会把后面的内容当成第二条命令直接写进设备"
+                "（例如 `display version\\r\\nreboot\\r\\nY` 会把设备重启掉）。\n"
+                "  要下发多条配置请用 hcl_apply_plan（JSON 计划里每条命令单独一个字符串）。")
+    match = _CONTROL_CHARS_RE.search(text)
+    if match is not None:
+        return ("拒绝执行：命令里包含控制字符 U+%04X（只接受可打印的单行命令）。\n"
+                "  控制字符会被控制台当成额外按键，等价于命令注入；请删掉后重试。"
+                % ord(match.group(0)))
+    return None
+
+
 def _check_errors(text: str) -> list[str]:
     """检出 Comware 报错行。"""
     hits: list[str] = []
@@ -816,6 +880,12 @@ class _Session:
           * `quit` → 只退一级。
         """
         line = cmd.strip()
+        # ★ 计划文件是调用方写的：单条命令里混进 CR/LF，等于把后面的内容当成
+        #   第二条命令送进设备（与 hcl_run_command 同一个注入面）。这里按**单行**
+        #   语义拒绝；`.strip()` 之后的尾随空白仍按原有行为规范化。
+        bad = _check_single_line(line)
+        if bad:
+            return "", bad
         if DESTRUCTIVE_RE.search(line):
             if not self.allow_destructive:
                 self.refused.append(line)
@@ -1288,7 +1358,14 @@ def tool_hcl_run_command(args: dict) -> str:
         port = int(args["port"])
     except (TypeError, ValueError):
         return "错误：port 必须是整数，收到 %r。" % args.get("port")
-    command = _text(args["command"]).strip()
+    # ★ 先校验**原始**字符串，再 strip：`.strip()` 会悄悄吃掉末尾换行，让
+    #   `display version\n` 看起来是合法单行命令；而换行/回车正是命令注入的载体，
+    #   必须按原样拒绝（见 _check_single_line）。白名单仍针对 strip 后的整条命令判断。
+    raw_command = _text(args["command"])
+    bad = _check_single_line(raw_command)
+    if bad:
+        return bad
+    command = raw_command.strip()
     timeout = float(args.get("timeout") or 20.0)
     max_chars = int(args.get("max_chars") or 4000)
 
@@ -1309,7 +1386,22 @@ def tool_hcl_run_command(args: dict) -> str:
                     "  上一次调用可能被超时打断，把会话留在了子视图里；**本命令没有执行**。\n"
                     "  重试即可（引擎会先归位）；若仍不行，用 h3c_apply_plan 下发一条 \"return\"。"
                     % (port, _pv_name))
+        # 旁路日志：面板的「正在操作」靠它。写失败不影响命令本身。
+        live = None
+        try:
+            live = _LiveLog(_live_path(_evidence_dir(), "run-%d" % port), [
+                "### %s  port=%s" % (_pv_name or ("端口 %d" % port), port),
+                "### 命令: %s" % command,
+                "### 模式: 只读查询",
+            ])
+            live.write("$ %s" % command)
+        except Exception:
+            live = None
         out = con.command(command, timeout=timeout)
+        if live is not None:
+            live.write(out)
+            live.write("[完成 %d 字符]" % len(out))
+            live.close()
     finally:
         if con is not None:
             con.close()
@@ -1421,6 +1513,53 @@ def _evidence_dir() -> Path:
             "无法创建证据目录 %s：%s\n"
             "  请检查配置项 evidence_root（插件侧是 evidenceRoot）是否指向一个可写目录。" % (d, exc))
     return d
+
+
+class _LiveLog:
+    """逐条命令**即时**落盘的旁路日志（面板的「正在配置的命令」就靠它）。
+
+    为什么另开文件而不是直接写最终证据文件：最终 `<设备>.txt` 是调用结束时一次性
+    写好的（含结论段），中途改它的格式会打破既有约定。这里写 `<evidence>/<stamp>/live-<设备>.txt`，
+    每写一行立刻 flush —— 面板按 0.1s 轮询尾巴就能看到「当前设备 / 当前命令 / 最近回显」。
+
+    任何 IO 失败都静默跳过：**看板坏掉不能影响下发本身**。
+    """
+
+    def __init__(self, path: Path, header: list[str]):
+        self.path = path
+        self._fh = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = path.open("w", encoding="utf-8", buffering=1)
+            for line in header:
+                self._fh.write(str(line).rstrip() + "\n")
+            self._fh.flush()
+        except Exception:
+            self._fh = None
+
+    def write(self, line: str) -> None:
+        if self._fh is None:
+            return
+        try:
+            self._fh.write(str(line).rstrip() + "\n")
+            self._fh.flush()
+        except Exception:
+            self._fh = None
+
+    def close(self) -> None:
+        try:
+            if self._fh is not None:
+                self._fh.close()
+        except Exception:
+            pass
+        self._fh = None
+
+
+def _live_path(out_dir: Path, name: str) -> Path:
+    """旁路日志路径：文件名前缀 `live-`，面板只认这些文件。"""
+    safe = re.sub(r"[^\w.\-]+", "_", name) or "device"
+    return out_dir / ("live-%s.txt" % safe)
+
 
 
 # --------------------------------------------------------------------------
@@ -1766,6 +1905,14 @@ def _apply_one_device(dev: dict, apply: bool, do_save: bool, timeout: float,
 
     con = None
     transcript: list[str] = []
+    # 旁路日志（面板「正在配置的命令」用）：每台设备一个 live-<设备>.txt，逐条 flush。
+    live_name = re.sub(r"[^\w.\-]+", "_", name) or "device"
+    live = _LiveLog(_live_path(out_dir, live_name), [
+        "### %s  port=%s" % (name, port),
+        "### 计划: %d 条命令" % len(commands),
+        "### 模式: %s%s" % ("下发" if apply else "预演(dry-run)",
+                            " + save force" if (apply and do_save) else ""),
+    ])
     try:
         con = _connect(port, timeout=max(timeout, 25.0))
         sess = _Session(con)
@@ -1792,10 +1939,15 @@ def _apply_one_device(dev: dict, apply: bool, do_save: bool, timeout: float,
 
         if apply and commands:
             for line in commands:
+                # ★ 先写旁路日志再执行：面板要在命令**执行期间**就能显示"正在配这条"。
+                live.write("$ %s" % line)
                 out, err = sess.run(line, timeout=timeout)
                 transcript.append("$ %s" % line)
                 if out:
                     transcript.append(out)
+                    live.write(out)
+                if err:
+                    live.write("!! 报错: %s" % err[:200])
                 result["applied"] += 1
                 if err:
                     result["errors"].append("%s -> %s" % (line, err[:160]))
@@ -1820,9 +1972,11 @@ def _apply_one_device(dev: dict, apply: bool, do_save: bool, timeout: float,
 
         if apply and do_save:
             sess.to_system(max(30.0, timeout))
+            live.write("$ save force")
             out, err = sess.run("save force", timeout=max(180.0, timeout))
             transcript.append("$ save force")
             transcript.append(out)
+            live.write(out)
             if err:
                 result["errors"].append("save force -> %s" % err[:160])
             result["saved"] = True
@@ -1853,23 +2007,38 @@ def _apply_one_device(dev: dict, apply: bool, do_save: bool, timeout: float,
                 result["change_report"].append("回读校验：%s" % note)
 
         for cmd in verify:
+            # 计划里的 `verify` 命令同样是调用方文件里的字符串：带 CR/LF 就拒绝，
+            # 不能当第二条命令写进设备（与 hcl_run_command 同一个注入面）。
+            bad_cmd = _check_single_line(cmd)
+            if bad_cmd:
+                result["errors"].append("verify 命令被拒绝：%s" % bad_cmd.splitlines()[0])
+                transcript.append("[verify 命令被拒绝] %r" % (cmd,))
+                continue
             try:
+                live.write("$ %s" % cmd)
                 out = con.command(cmd, timeout=max(180.0, timeout))
             except (ConsoleError, ConsoleTimeout) as exc:
                 out = "[超时/失败] %s" % exc
                 result["warnings"].append("%s 超时" % cmd)
             transcript.append("$ %s" % cmd)
             transcript.append(out)
+            live.write(out)
             result["verify_ok"] += 1
     except (ConsoleError, ConsoleTimeout) as exc:
         result["errors"].append("%s: %s" % (type(exc).__name__, exc))
         transcript.append("[连接/会话错误] %s: %s" % (type(exc).__name__, exc))
+        live.write("!! %s: %s" % (type(exc).__name__, exc))
     except Exception as exc:
         result["errors"].append("%s: %s" % (type(exc).__name__, exc))
         transcript.append("[异常] %s" % traceback.format_exc())
     finally:
         if con is not None:
             con.close()
+        live.write("--- 结论 ---")
+        live.write("已执行 %d / 计划 %d 条，报错 %d 处%s"
+                   % (result["applied"], len(commands), len(result["errors"]),
+                      "，已保存" if result.get("saved") else ""))
+        live.close()
         # 证据必须无条件落盘 —— 中途失败时才是最需要它的时候
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2022,6 +2191,13 @@ def tool_hcl_apply_plan(args: dict) -> str:
         if not echo:
             out.append("")
             out.append("（默认不回显全部命令；要看全部传 echo_commands=true。）")
+        _board_event(
+            "apply", plan=str(p), dry_run=True, save=False,
+            devices=[{"name": _text(d.get("name") or d.get("hostname") or "?"),
+                      "port": d.get("port"),
+                      "commands": len(_plan_commands(d))} for d in devices],
+            commands=sum(len(_plan_commands(d)) for d in devices),
+            errors=0, evidence=None)
         return "\n".join(out)
 
     out_dir = _evidence_dir()
@@ -2092,6 +2268,15 @@ def tool_hcl_apply_plan(args: dict) -> str:
         lines.append("回读校验：%d 条命令下发后配置无变化、%d 条新增配置没进 startup"
                      % (nochange_total, unsaved_total))
     lines.append("证据目录: %s" % out_dir)
+    _board_event(
+        "apply", plan=str(p), dry_run=False, save=bool(save),
+        devices=[{"name": _text(r.get("name")), "port": r.get("port"),
+                  "commands": r.get("applied", 0),
+                  "errors": len(r.get("errors") or []),
+                  "saved": bool(r.get("saved")),
+                  "verify": r.get("verify_ok", 0)} for r in results],
+        commands=sum(r.get("applied", 0) for r in results),
+        errors=total_errors, evidence=str(out_dir))
     return "\n".join(lines)
 
 
@@ -2128,6 +2313,12 @@ def _run_check(con: Console, check: dict, timeout: float) -> dict:
     expect/expect_not 的匹配语义与 skill 的 verify.py 一致。
     """
     cmd = _text(check.get("cmd") or "")
+    # ★ 清单文件是调用方写的：命令里带 CR/LF/控制字符就不能下发（注入面）。
+    #   但这不是"断言不成立"，所以在判定分类里记 ERROR（未判定），不记 FAIL。
+    bad_cmd = _check_single_line(cmd)
+    if bad_cmd:
+        return {"status": VERIFY_ERROR, "snippet": "命令含换行/控制字符，拒绝执行",
+                "detail": bad_cmd}
     per = float(check.get("timeout") or timeout)
     try:
         out = con.command(cmd, timeout=per)
@@ -2418,6 +2609,10 @@ def tool_hcl_verify(args: dict) -> str:
         lines.append("证据: %s" % ev)
     except Exception as exc:
         lines.append("（证据落盘失败: %s）" % exc)
+    _board_event(
+        "verify", checklist=str(p), total=total,
+        passed=counts[VERIFY_PASS], failed=counts[VERIFY_FAIL],
+        undecided=undecided, evidence=str(out_dir))
     return "\n".join(lines)
 
 
@@ -2498,6 +2693,142 @@ def _parse_memory_file(path: Path, key: str) -> list[_Block]:
         if cur is not None:
             cur.body.append(line)
     return blocks
+
+
+def tool_hcl_export_configs(args: dict) -> str:
+    """导出每台设备的 running-config（交付物用）。只读。
+
+    args:
+      ports     : 控制台端口数组（省略则用设置里的 ports）
+      out_dir   : 输出目录（省略则落在证据目录 deliver-<时间戳>）
+      timeout   : 单条命令等待秒数（默认 25）
+      workers   : 并发设备数 1-5（默认 4）
+      extra_cmds: 额外要导出的只读命令（如 ["display ip routing-table"]），
+                  每条落成 <设备>.<序号>.txt
+
+    返回：一段简短汇总 + export.json 的路径（全文在文件里，不回灌上下文）。
+    """
+    try:
+        ports = [int(p) for p in (args.get("ports") or [])]
+    except (TypeError, ValueError):
+        return "错误：ports 必须是整数数组。"
+    if not ports:
+        try:
+            ports = [int(p) for p in (CONFIG.get("ports") or [])]
+        except (TypeError, ValueError):
+            ports = []
+    if not ports:
+        return "错误：没有可导出的端口：传 ports，或在设置里配置 ports。"
+
+    timeout = float(args.get("timeout") or 25.0)
+    workers = max(1, min(5, int(args.get("workers") or 4), len(ports)))
+    extra = [ _text(c).strip() for c in (args.get("extra_cmds") or []) if _text(c).strip() ]
+    for cmd in extra:
+        bad = _check_readonly(cmd)
+        if bad:
+            return "错误：extra_cmds 里只能放只读命令：%s" % bad
+
+    out_raw = _text(args.get("out_dir") or "").strip()
+    if out_raw:
+        root = Path(out_raw)
+    else:
+        root = _evidence_dir() / ("deliver-%s" % datetime.now().strftime("%Y%m%d-%H%M%S"))
+    cfg_dir = root / "configs"
+    try:
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return "错误：无法创建输出目录 %s：%s" % (root, exc)
+
+    def _one(port: int) -> dict:
+        item: dict = {"port": port, "ok": False, "name": None, "model": None,
+                      "version_head": "", "file": None, "bytes": 0, "lines": 0,
+                      "extra": [], "error": None}
+        con = None
+        try:
+            con = _connect(port, timeout=max(timeout, 25.0))
+            _to_user_view(con, timeout)
+            pv, kind = _prompt_info(con)
+            if kind is None:
+                item["error"] = "控制台视图未归位（提示符 %r），本次没导出" % pv
+                return item
+            item["name"] = pv or ("port%d" % port)
+            ver = con.command("display version", timeout=timeout)
+            item["version_head"] = "\n".join([ln for ln in _text(ver).splitlines() if ln.strip()][:3])
+            m = re.search(r"H3C\s+([A-Za-z0-9][A-Za-z0-9\-]+)", _text(ver))
+            if m:
+                item["model"] = m.group(1)
+            cfg = con.command("display current-configuration", timeout=max(timeout * 2, 40.0))
+            if not _text(cfg).strip():
+                item["error"] = "display current-configuration 没有回显"
+                return item
+            safe = re.sub(r"[^0-9A-Za-z_.\-]", "_", item["name"]) or ("port%d" % port)
+            f = cfg_dir / (safe + ".cfg")
+            f.write_text(_text(cfg), encoding="utf-8")
+            item["file"] = str(f)
+            item["bytes"] = len(_text(cfg).encode("utf-8"))
+            item["lines"] = _text(cfg).count("\n") + 1
+            for idx, cmd in enumerate(extra, 1):
+                try:
+                    out = con.command(cmd, timeout=timeout)
+                except Exception as exc:
+                    out = "命令执行失败：%s: %s" % (type(exc).__name__, exc)
+                ef = cfg_dir / ("%s.%d.txt" % (safe, idx))
+                ef.write_text("$ %s\n%s" % (cmd, _text(out)), encoding="utf-8")
+                item["extra"].append({"cmd": cmd, "file": str(ef)})
+            item["ok"] = True
+            return item
+        except Exception as exc:
+            item["error"] = "%s: %s" % (type(exc).__name__, exc)
+            return item
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    results: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_one, port) for port in ports]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                results.append({"port": None, "ok": False,
+                                "error": "内部异常 %s: %s" % (type(exc).__name__, exc)})
+    results.sort(key=lambda r: (not r.get("ok"), r.get("name") or "", r.get("port") or 0))
+
+    ok = [r for r in results if r.get("ok")]
+    bad = [r for r in results if not r.get("ok")]
+    manifest = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "out_dir": str(root),
+        "config_dir": str(cfg_dir),
+        "devices": ok,
+        "failed": bad,
+        "totals": {"devices": len(ok), "failed": len(bad),
+                   "lines": sum(r.get("lines") or 0 for r in ok),
+                   "bytes": sum(r.get("bytes") or 0 for r in ok)},
+    }
+    mf = root / "export.json"
+    try:
+        mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        return "错误：清单写入失败 %s：%s" % (mf, exc)
+
+    _board_event("export", out_dir=str(root), devices=len(ok), failed=len(bad),
+                 lines=manifest["totals"]["lines"])
+    lines = ["== 导出 running-config ==", "输出目录: %s" % root,
+             "清单: %s" % mf,
+             "成功 %d 台 / 失败 %d 台，合计 %d 行"
+             % (len(ok), len(bad), manifest["totals"]["lines"])]
+    for r in ok:
+        lines.append("  %-10s port=%-6s %-16s %5d 行  %s"
+                     % (r.get("name"), r.get("port"), (r.get("model") or "-"),
+                        r.get("lines") or 0, r.get("file")))
+    for r in bad:
+        lines.append("  [!] port=%s 失败：%s" % (r.get("port"), r.get("error")))
+    return "\n".join(lines)
 
 
 def tool_hcl_search_memory(args: dict) -> str:
@@ -4073,6 +4404,7 @@ TOOL_HANDLERS = {
     "hcl_get_facts": tool_hcl_get_facts,
     "hcl_apply_plan": tool_hcl_apply_plan,
     "hcl_verify": tool_hcl_verify,
+    "hcl_export_configs": tool_hcl_export_configs,
     "hcl_search_memory": tool_hcl_search_memory,
     "hcl_link_watch": tool_hcl_link_watch,
     "hcl_doctor": tool_hcl_doctor,
