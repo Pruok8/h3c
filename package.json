@@ -1,0 +1,91 @@
+{
+  "name": "dsh-netlab",
+  "version": "0.12.0",
+  "description": "Multi-platform network lab automation for DeepSeek Harness: H3C/Comware on HCL (13 h3c_* tools + 11 hcl_bridge_* control-plane tools) and Huawei/VRP on eNSP (ensp_topo.py device discovery). Per-platform knowledge split under references/platforms/.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./hclbridge": {
+      "default": "./lib/hclbridge/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "scripts",
+    "py",
+    "test",
+    "references",
+    "cordis.patch.yml",
+    "selftest.mjs",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pruok8/h3c.git",
+    "directory": "dsh-h3clab"
+  },
+  "homepage": "https://github.com/Pruok8/h3c/tree/main/dsh-h3clab#readme",
+  "bugs": {
+    "url": "https://github.com/Pruok8/h3c/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [],
+      "external": []
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "netlab",
+    "h3c",
+    "hcl",
+    "comware",
+    "huawei",
+    "ensp",
+    "vrp",
+    "wlan",
+    "mcp"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-tools": "^0.1.5-rc.2 || ^0.2.0-rc.2 || ^0.2.1-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.2"
+  },
+  "scripts": {
+    "selftest": "node selftest.mjs",
+    "selftest:hclbridge": "python test/hclbridge_selftest.py",
+    "selftest:hclbridged": "python test/hclbridged_selftest.py",
+    "smoke:hclbridge": "node test/hclbridge-smoke.mjs",
+    "test:integration": "node test/hclbridge-integration.test.mjs",
+    "test:daemon": "node test/hclbridge-daemon.test.mjs",
+    "test:mcp-queue": "node test/mcp-client-queue.test.mjs",
+    "sync-all": "node scripts/sync-all.mjs",
+    "check-sync": "node scripts/sync-all.mjs --check",
+    "sync-server": "node scripts/sync-server.mjs"
+  }
+}

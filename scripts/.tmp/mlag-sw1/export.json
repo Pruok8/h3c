@@ -1,0 +1,26 @@
+{
+  "generated_at": "2026-11-17 21:19:54",
+  "out_dir": ".tmp\\mlag-sw1",
+  "config_dir": ".tmp\\mlag-sw1\\configs",
+  "devices": [
+    {
+      "port": 30008,
+      "ok": true,
+      "name": "H3C",
+      "model": "Comware",
+      "version_head": "H3C Comware Software, Version 7.1.070, Alpha 7170\nCopyright (c) 2004-2022 New H3C Technologies Co., Ltd. All rights reserved.\nH3C S6850 uptime is 0 weeks, 0 days, 6 hours, 5 minutes",
+      "file": ".tmp\\mlag-sw1\\configs\\H3C.cfg",
+      "bytes": 6985,
+      "lines": 709,
+      "extra": [],
+      "error": null
+    }
+  ],
+  "failed": [],
+  "totals": {
+    "devices": 1,
+    "failed": 0,
+    "lines": 709,
+    "bytes": 6985
+  }
+}
