@@ -1,0 +1,18 @@
+tech: vlan
+desc: VLAN 创建 + 接口划分（access / trunk）
+params:
+  vlans:    {type: str, required: true, desc: "VLAN 列表，空格分隔，如 '10 20 99'"}
+  intf:     {type: str, desc: "接口名（不给则只建 VLAN）"}
+  mode:     {type: str, default: access, desc: "access | trunk"}
+  pvid:     {type: int, desc: "trunk 的 pvid（通常管理 VLAN）"}
+  allow:    {type: str, desc: "trunk 放通的 VLAN 列表"}
+build:
+  comware:
+    - "vlan {{ vlans.split()[0] }}"
+    - "quit"
+  vrp:
+    - "vlan batch {{ vlans }}"
+verify:
+  - desc: "VLAN {{ vlans.split()[0] }} 已创建"
+    cmd: "display vlan brief"
+    expect: ["{{ vlans.split()[0] }}"]

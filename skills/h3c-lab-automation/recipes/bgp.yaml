@@ -1,0 +1,32 @@
+tech: bgp
+desc: BGP 邻居 + 宣告网段（iBGP / eBGP）
+params:
+  as:       {type: int, required: true, desc: "本地 AS"}
+  router_id: {type: str, required: true}
+  peers:    {type: str, required: true, desc: "邻居，格式 ip:as，多个用逗号分隔，如 '10.255.5.2:200,10.255.6.2:100'"}
+  networks: {type: str, default: "", desc: "要宣告的网段，逗号分隔（可空）"}
+build:
+  comware:
+    - "bgp {{ as }}"
+    - "router-id {{ router_id }}"
+    - "{% for p in peers.split(',') %}peer {{ p.split(':')[0] }} as-number {{ p.split(':')[1] }}"
+    - "{% endfor %}address-family ipv4 unicast"
+    - "{% for n in networks.split(',') if networks %}{% if n.strip() %}network {{ n.strip() }}"
+    - "{% endif %}{% endfor %}{% for p in peers.split(',') %}peer {{ p.split(':')[0] }} enable"
+    - "{% endfor %}quit"
+    - "quit"
+    - "quit"
+  vrp:
+    - "bgp {{ as }}"
+    - "router-id {{ router_id }}"
+    - "{% for p in peers.split(',') %}peer {{ p.split(':')[0] }} as-number {{ p.split(':')[1] }}"
+    - "{% endfor %}ipv4-family unicast"
+    - "{% for n in networks.split(',') if networks %}{% if n.strip() %}network {{ n.strip() }}"
+    - "{% endif %}{% endfor %}{% for p in peers.split(',') %}peer {{ p.split(':')[0] }} enable"
+    - "{% endfor %}quit"
+    - "quit"
+    - "quit"
+verify:
+  - desc: "BGP 邻居全部 Established"
+    cmd: "display bgp peer ipv4"
+    expect: ["Peers in established state: {{ peers.split(',')|length }}"]

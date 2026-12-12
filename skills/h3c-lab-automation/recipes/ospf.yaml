@@ -1,0 +1,29 @@
+tech: ospf
+desc: OSPF 进程 + 区域宣告（多区域时多次调用）
+params:
+  pid:      {type: int, default: 1}
+  router_id: {type: str, required: true}
+  area:     {type: str, default: "0.0.0.0", desc: "区域号，如 0.0.0.0 / 0.0.0.1"}
+  networks: {type: str, required: true, desc: "要宣告的网段+反掩码，用逗号分隔，如 '10.0.0.0 0.0.0.255,10.255.0.0 0.0.255.255'"}
+build:
+  comware:
+    - "ospf {{ pid }} router-id {{ router_id }}"
+    - "area {{ area }}"
+    - "{% for n in networks.split(',') %}network {{ n.strip() }}"
+    - "{% endfor %}quit"
+    - "quit"
+    - "quit"
+  vrp:
+    - "ospf {{ pid }} router-id {{ router_id }}"
+    - "area {{ area.split('.')[3] if '.' in area else area }}"
+    - "{% for n in networks.split(',') %}network {{ n.strip() }}"
+    - "{% endfor %}quit"
+    - "quit"
+    - "quit"
+verify:
+  - desc: "OSPF 邻居应建立（Full）"
+    cmd: "display ospf peer"
+    expect: ["Full"]
+  - desc: "Router ID 为 {{ router_id }}"
+    cmd: "display ospf brief"
+    expect: ["{{ router_id }}"]

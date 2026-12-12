@@ -1,0 +1,39 @@
+tech: lag
+desc: 链路聚合（静态 / LACP），带正确的成员-模式-顺序
+params:
+  id:       {type: int, required: true, desc: "聚合组编号"}
+  members:  {type: str, required: true, desc: "成员口，空格分隔，如 'GE1/0/1 GE1/0/2'"}
+  mode:     {type: str, default: dynamic, desc: "dynamic(LACP) | static"}
+  rebuild:  {type: bool, default: false, desc: "true 时先 undo 聚合口（踩过坑的必备步骤）"}
+  allow:    {type: str, desc: "trunk 放通 VLAN"}
+  pvid:     {type: int, desc: "trunk pvid"}
+build:
+  comware:
+    - "{% if rebuild %}undo interface Bridge-Aggregation {{ id }}{% endif %}"
+    - "interface Bridge-Aggregation {{ id }}"
+    - "{% if mode == 'dynamic' %}link-aggregation mode dynamic{% endif %}"
+    - "quit"
+    - "{% for m in members.split() %}interface {{ m }}"
+    - "port link-aggregation group {{ id }}"
+    - "quit"
+    - "{% endfor %}interface Bridge-Aggregation {{ id }}"
+    - "{% if allow %}port link-type trunk"
+    - "port trunk permit vlan {{ allow }}{% endif %}"
+    - "{% if pvid %}port trunk pvid vlan {{ pvid }}{% endif %}"
+    - "quit"
+  vrp:
+    - "interface Eth-Trunk {{ id }}"
+    - "{% if mode == 'dynamic' %}mode lacp-static{% endif %}"
+    - "quit"
+    - "{% for m in members.split() %}interface {{ m }}"
+    - "eth-trunk {{ id }}"
+    - "quit"
+    - "{% endfor %}interface Eth-Trunk {{ id }}"
+    - "{% if allow %}port link-type trunk"
+    - "port trunk allow-pass vlan {{ allow }}{% endif %}"
+    - "{% if pvid %}port trunk pvid vlan {{ pvid }}{% endif %}"
+    - "quit"
+verify:
+  - desc: "聚合组 {{ id }} 的成员全部 selected"
+    cmd: "display link-aggregation summary"
+    expect: ["(BAGG|Eth-Trunk)\\s*{{ id }}\\s+D?\\s*.*\\s{{ members.split()|length }}\\s+0\\s"]

@@ -1,0 +1,30 @@
+tech: mlag
+desc: M-LAG（H3C DR 系统）— 含正确的建口/成员/peer-link 顺序
+params:
+  sys_mac:   {type: str, required: true, desc: "两台共用的 system-mac，如 0000-0000-0001"}
+  sys_num:   {type: int, required: true, desc: "本机编号 1 或 2"}
+  peer_members: {type: str, required: true, desc: "peer-link 成员口，空格分隔"}
+  keepalive_ip: {type: str, required: true, desc: "本机 keepalive 地址"}
+  peer_keepalive_ip: {type: str, required: true, desc: "对端 keepalive 地址"}
+  peer_id:   {type: int, default: 1, desc: "peer-link 聚合组号"}
+  priority:  {type: int, default: 100}
+build:
+  comware:
+    - "m-lag system-mac {{ sys_mac }}"
+    - "m-lag system-number {{ sys_num }}"
+    - "m-lag system-priority {{ priority }}"
+    - "m-lag keepalive ip destination {{ peer_keepalive_ip }}"
+    - "undo interface Bridge-Aggregation {{ peer_id }}"
+    - "interface Bridge-Aggregation {{ peer_id }}"
+    - "link-aggregation mode dynamic"
+    - "quit"
+    - "{% for m in peer_members.split() %}interface {{ m }}"
+    - "port link-aggregation group {{ peer_id }}"
+    - "quit"
+    - "{% endfor %}interface Bridge-Aggregation {{ peer_id }}"
+    - "port m-lag peer-link {{ peer_id }}"
+    - "quit"
+verify:
+  - desc: "M-LAG peer-link 与 keepalive 都应 UP"
+    cmd: "display m-lag summary"
+    expect: ["Peer-link interface state \\(cause\\): UP", "Keepalive link state \\(cause\\): UP"]

@@ -1,0 +1,74 @@
+tech: ipsec
+desc: 站点到站点 IPSec（IKEv1 主模式 + PSK + ESP）
+params:
+  name:      {type: int, default: 1, desc: "策略编号"}
+  acl_id:    {type: int, default: 3000}
+  local_net: {type: str, required: true, desc: "本地保护网段，如 11.11.1.0 0.0.0.255"}
+  remote_net: {type: str, required: true, desc: "对端保护网段"}
+  peer_ip:   {type: str, required: true, desc: "对端公网地址"}
+  psk:       {type: str, required: true}
+  intf:      {type: str, required: true, desc: "应用策略的接口，如 GE0/1"}
+build:
+  comware:
+    - "acl advanced {{ acl_id }}"
+    - "rule 0 permit ip source {{ local_net }} destination {{ remote_net }}"
+    - "quit"
+    - "ike proposal {{ name }}"
+    - "encryption-algorithm aes-cbc-256"
+    - "authentication-algorithm sha256"
+    - "dh group14"
+    - "quit"
+    - "ike keychain {{ name }}"
+    - "pre-shared-key address {{ peer_ip }} 255.255.255.255 key simple {{ psk }}"
+    - "quit"
+    - "ike profile {{ name }}"
+    - "keychain {{ name }}"
+    - "proposal {{ name }}"
+    - "match remote identity address {{ peer_ip }} 255.255.255.255"
+    - "quit"
+    - "ipsec transform-set {{ name }}"
+    - "esp encryption-algorithm aes-cbc-256"
+    - "esp authentication-algorithm sha256"
+    - "quit"
+    - "ipsec policy {{ name }} 10 isakmp"
+    - "security acl {{ acl_id }}"
+    - "ike-profile {{ name }}"
+    - "transform-set {{ name }}"
+    - "remote-address {{ peer_ip }}"
+    - "quit"
+    - "interface {{ intf }}"
+    - "ipsec apply policy {{ name }}"
+    - "quit"
+  vrp:
+    - "acl number {{ acl_id }}"
+    - "rule permit ip source {{ local_net }} destination {{ remote_net }}"
+    - "quit"
+    - "ike proposal {{ name }}"
+    - "encryption-algorithm aes-cbc-256"
+    - "authentication-algorithm sha2-256"
+    - "dh group14"
+    - "quit"
+    - "ike peer {{ name }} v1"
+    - "pre-shared-key simple {{ psk }}"
+    - "ike-proposal {{ name }}"
+    - "remote-address {{ peer_ip }}"
+    - "quit"
+    - "ipsec proposal {{ name }}"
+    - "esp encryption-algorithm aes-256"
+    - "esp authentication-algorithm sha2-256"
+    - "quit"
+    - "ipsec policy {{ name }} 10 isakmp"
+    - "security acl {{ acl_id }}"
+    - "ike-peer {{ name }}"
+    - "proposal {{ name }}"
+    - "quit"
+    - "interface {{ intf }}"
+    - "ipsec policy {{ name }}"
+    - "quit"
+verify:
+  - desc: "IPSec SA 应已建立"
+    cmd: "display ipsec sa"
+    expect: ["{{ peer_ip }}"]
+  - desc: "IKE SA 应已建立"
+    cmd: "display ike sa"
+    expect: ["RD|SA established"]

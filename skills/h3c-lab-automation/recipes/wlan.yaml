@@ -1,0 +1,75 @@
+tech: wlan
+desc: AC 双 SSID（VAP + AP 组 + CAPWAP 源 + DHCP）
+params:
+  ssid1:     {type: str, required: true, desc: "第一个 SSID，如 LYM_1"}
+  ssid2:     {type: str, required: true, desc: "第二个 SSID，如 LYM_2"}
+  vlan1:     {type: int, required: true}
+  vlan2:     {type: int, required: true}
+  vlan_mgmt: {type: int, default: 99}
+  psk:       {type: str, required: true}
+  sec_name:  {type: str, required: true, desc: "security-profile 名，如 LYM"}
+  loopback_ip: {type: str, required: true, desc: "LoopBack0 地址，如 1.11.22.1"}
+  ap_mgmt_net: {type: str, default: "192.168.99.0", desc: "AP 管理网段"}
+  ap_gw:     {type: str, default: "192.168.99.254"}
+build:
+  vrp:
+    - "vlan batch {{ vlan1 }} {{ vlan2 }} {{ vlan_mgmt }}"
+    - "dhcp enable"
+    - "interface Vlanif {{ vlan1 }}"
+    - "ip address {{ loopback_ip.rsplit('.',1)[0].replace('1.','192.168.') }}.254 24"
+    - "dhcp select interface"
+    - "quit"
+    - "interface Vlanif {{ vlan2 }}"
+    - "ip address {{ loopback_ip.rsplit('.',1)[0].replace('1.','192.168.') }}.254 24"
+    - "dhcp select interface"
+    - "quit"
+    - "interface Vlanif {{ vlan_mgmt }}"
+    - "ip address {{ ap_gw }} 24"
+    - "dhcp select interface"
+    - "quit"
+    - "interface LoopBack 0"
+    - "ip address {{ loopback_ip }} 32"
+    - "quit"
+    - "capwap source interface LoopBack 0"
+    - "wlan"
+    - "security-profile name {{ sec_name }}"
+    - "security wpa2 psk pass-phrase {{ psk }} aes"
+    - "quit"
+    - "ssid-profile name {{ ssid1 }}"
+    - "ssid {{ ssid1 }}"
+    - "quit"
+    - "ssid-profile name {{ ssid2 }}"
+    - "ssid {{ ssid2 }}"
+    - "quit"
+    - "vap-profile name V1"
+    - "forward-mode tunnel"
+    - "service-vlan vlan-id {{ vlan1 }}"
+    - "ssid-profile {{ ssid1 }}"
+    - "security-profile {{ sec_name }}"
+    - "quit"
+    - "vap-profile name V2"
+    - "forward-mode tunnel"
+    - "service-vlan vlan-id {{ vlan2 }}"
+    - "ssid-profile {{ ssid2 }}"
+    - "security-profile {{ sec_name }}"
+    - "quit"
+    - "ap-group name {{ ssid1 }}"
+    - "{% for r in range(2) %}radio {{ r }}"
+    - "vap-profile V1 wlan 1"
+    - "quit"
+    - "{% endfor %}quit"
+    - "ap-group name {{ ssid2 }}"
+    - "{% for r in range(2) %}radio {{ r }}"
+    - "vap-profile V2 wlan 1"
+    - "quit"
+    - "{% endfor %}quit"
+    - "ap auth-mode no-auth"
+    - "quit"
+    - "quit"
+verify:
+  - desc: "两个 SSID 已配置"
+    cmd: "display current-configuration"
+    expect: ["ssid {{ ssid1 }}", "ssid {{ ssid2 }}"]
+  - desc: "业务 VLAN 对应正确"
+    cmd: "display current-configuration"
+    expect: ["service-vlan vlan-id {{ vlan1 }}", "service-vlan vlan-id {{ vlan2 }}"]

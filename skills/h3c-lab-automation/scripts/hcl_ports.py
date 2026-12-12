@@ -79,23 +79,37 @@ def main() -> int:
     ap.add_argument("--json", default=None, help="把结果存成 JSON")
     ap.add_argument("--no-model", action="store_true", help="不跑 display version")
     ap.add_argument("--prompt-timeout", type=float, default=25.0)
+    ap.add_argument("--workers", type=int, default=10, help="并发探测线程数（默认 10）")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
 
     ports = parse_ports(args.ports)
     found: list[dict] = []
-    for port in ports:
-        info = probe(args.host, port, prompt_timeout=args.prompt_timeout,
+
+    # 并发探测：单台要 2.7 s（握手占大头），串行扫 10 台就是 27 s，
+    # 并发后基本等于"最慢的那一台"的耗时（约 3 s）。
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def _one(port: int):
+        return probe(args.host, port, prompt_timeout=args.prompt_timeout,
                      want_model=not args.no_model, debug=args.debug)
-        if info is None:
-            continue
-        found.append(info)
-        print("  %d  %-12s %-10s %s" % (
-            port,
-            info["hostname"] or "?",
-            info["model"] or "?",
-            info["error"] or "",
-        ), flush=True)
+
+    workers = max(1, min(args.workers, len(ports) or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_one, p): p for p in ports}
+        for fut in as_completed(futs):
+            info = fut.result()
+            if info is None:
+                continue
+            found.append(info)
+            print("  %d  %-12s %-10s %s" % (
+                info["port"],
+                info["hostname"] or "?",
+                info["model"] or "?",
+                info["error"] or "",
+            ), flush=True)
+
+    found.sort(key=lambda x: x["port"])
 
     print()
     if not found:

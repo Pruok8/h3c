@@ -1,0 +1,31 @@
+tech: vrrp
+desc: VRRP 主备网关（双机冗余）
+params:
+  vlan:      {type: int, required: true, desc: "业务 VLAN / VRID"}
+  vip:       {type: str, required: true, desc: "虚拟网关地址"}
+  host_id:   {type: int, required: true, desc: "本机在网段的最后一个八位组"}
+  mask:      {type: int, default: 24}
+  priority:  {type: int, default: 120, desc: ">100 为 Master，100 为 Backup"}
+  preempt:   {type: int, default: 10, desc: "抢占延迟秒数"}
+build:
+  comware:
+    - "interface Vlan-interface {{ vlan }}"
+    - "ip address {{ net }}.{{ host_id }} {{ mask }}"
+    - "vrrp vrid {{ vlan }} virtual-ip {{ vip }}"
+    - "vrrp vrid {{ vlan }} priority {{ priority }}"
+    - "vrrp vrid {{ vlan }} preempt-mode delay {{ preempt }}"
+    - "quit"
+  vrp:
+    - "interface Vlanif {{ vlan }}"
+    - "ip address {{ net }}.{{ host_id }} {{ mask }}"
+    - "vrrp vrid {{ vlan }} virtual-ip {{ vip }}"
+    - "vrrp vrid {{ vlan }} priority {{ priority }}"
+    - "vrrp vrid {{ vlan }} preempt-mode delay {{ preempt }}"
+    - "quit"
+verify:
+  - desc: "VLAN {{ vlan }} 的 VRRP 应为 {{ expect_state }}"
+    cmd: "display vrrp"
+    expect: ["Vlan{{ vlan }}\\s+{{ vlan }}\\s+{{ expect_state }}"]
+  - desc: "虚拟网关 {{ vip }} 已配置"
+    cmd: "display vrrp"
+    expect: ["{{ vip }}"]

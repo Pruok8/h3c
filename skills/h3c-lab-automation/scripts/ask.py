@@ -63,11 +63,45 @@ def _split_args(argv):
     return port, " ".join(rest), single, auto_yes, timeout
 
 
+def _try_askd(port, script_text, single, timeout):
+    """优先走常驻守护（连接复用，单条 ~0.2 s）。守护没起就返回 None 让调用方降级直连。"""
+    import json
+    import socket
+    try:
+        s = socket.create_connection(("127.0.0.1", 19777), timeout=2.0)
+        s.settimeout(timeout + 10)
+        req = {"port": port, "cmd": script_text, "single": single, "timeout": timeout}
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        res = json.loads(buf.decode("utf-8", "replace").strip() or "{}")
+        if not res.get("ok"):
+            print("[askd] 失败：%s —— 降级直连" % res.get("error"))
+            return None
+        print("[askd] %d ms" % res.get("ms", 0))
+        print(res.get("out", ""))
+        return 0
+    except Exception:
+        return None
+
+
 def main() -> int:
     port, script_text, single, auto_yes, timeout = _split_args(sys.argv[1:])
     if port is None or not script_text:
         print(__doc__)
         return 1
+
+    # 守护优先：一条连接反复用，单条命令 3 s -> 0.2 s。
+    # 带确认提示的命令（save/reboot/...）不走守护，交给下面的直连逻辑处理 y/n。
+    if not auto_yes and not _CONFIRM.search(script_text):
+        rc = _try_askd(port, script_text, single, timeout)
+        if rc is not None:
+            return rc
 
     script = [script_text] if single else script_text.split("|")
 
